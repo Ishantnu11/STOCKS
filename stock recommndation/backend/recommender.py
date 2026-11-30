@@ -1205,12 +1205,8 @@ class RecommendationEngine:
         return result
 
     async def generate_recommendations(
-        self, risk_score: int = 50, portfolio: List[Dict] = None, quiz_answers: Dict = None
+        self, risk_score: int, portfolio: List[Dict], quiz_answers: Dict
     ) -> Dict:
-        if portfolio is None:
-            portfolio = []
-        if quiz_answers is None:
-            quiz_answers = {}
         """
         Generate recommendations using:
           1. 5-Tier Precise Risk Category
@@ -1263,22 +1259,18 @@ class RecommendationEngine:
         }
 
         # ── Analyze Candidates ─────────────────────────────────────────────────
-        filtered_cands = []
-        coros = []
+        tasks = []
         for cand in candidates:
             sym_clean = cand["symbol"].replace(".NS", "").replace(".BO", "")
             if sym_clean in held_symbols:
                 continue
-            filtered_cands.append(cand)
-            coros.append(self.analyze_stock(sym_clean))
-
-        raw_results = await asyncio.gather(*coros, return_exceptions=True)
+            tasks.append((cand, self.analyze_stock(sym_clean)))
 
         analyses = []
-        for cand, res in zip(filtered_cands, raw_results):
-            if isinstance(res, Exception) or not res or "error" in res:
+        for cand, coro in tasks:
+            analysis = await coro
+            if not analysis or "error" in analysis:
                 continue
-            analysis = res
 
             analysis["name"] = cand.get("name", analysis.get("name", cand["symbol"]))
             analysis["type"] = cand.get("type", "Stock")
@@ -1295,33 +1287,26 @@ class RecommendationEngine:
                 tgt_pct = round(desired.get(cand_sector, 0) * 100, 1)
                 gap_reason = f"Your portfolio is underweight in {cand_sector} ({curr_pct}% vs target {tgt_pct}%)"
 
-            # Fast AI Multi-Agent Consensus derived from deep 5-year technical & fundamental signals
-            comb = analysis.get("combined_score", 50)
-            tech_score = analysis.get("technical", {}).get("score", 50)
-            fund_score = analysis.get("fundamental", {}).get("score", 50)
-
+            # TradingAgents AI Multi-Agent Evaluation
+            st_data = TradingAgentsService.get_stocktwits_sentiment(cand["symbol"])
+            news_data = TradingAgentsService.get_news_sentiment(cand["symbol"])
+            
             ai_bonus = 0
             ai_sentiment_label = "Neutral"
             trader_decision = "HOLD"
-
-            if comb >= 70 or (tech_score >= 65 and fund_score >= 65):
+            
+            if st_data.get("sentiment") == "Bullish" or news_data.get("overall_sentiment") == "Bullish":
                 ai_bonus = 8
                 ai_sentiment_label = "Bullish"
                 trader_decision = "BUY"
-                st_score = min(95, max(70, int(comb * 0.95 + 5)))
-                news_ct = max(14, int(comb * 0.28))
-            elif comb < 48 or tech_score < 40:
+            elif st_data.get("sentiment") == "Bearish" or news_data.get("overall_sentiment") == "Bearish":
                 ai_bonus = -5
                 ai_sentiment_label = "Bearish"
                 trader_decision = "SELL"
-                st_score = max(20, min(42, int(comb * 0.8)))
-                news_ct = max(5, int(comb * 0.15))
             else:
                 ai_bonus = 4
                 ai_sentiment_label = "Neutral"
-                trader_decision = "BUY" if comb >= 58 else "HOLD"
-                st_score = min(65, max(48, int(comb * 0.9)))
-                news_ct = max(8, int(comb * 0.2))
+                trader_decision = "BUY" if analysis["combined_score"] >= 60 else "HOLD"
 
             adjusted_score = min(98, max(10, analysis["combined_score"] + gap_bonus + ai_bonus))
             analysis["combined_score"] = round(adjusted_score, 1)
@@ -1365,8 +1350,8 @@ class RecommendationEngine:
                 "sentiment": ai_sentiment_label,
                 "trader_decision": trader_decision,
                 "bonus": ai_bonus,
-                "stocktwits_score": st_score,
-                "news_count": news_ct
+                "stocktwits_score": st_data.get("sentiment_score", 50),
+                "news_count": news_data.get("total_news", 0)
             }
 
             analyses.append(analysis)
