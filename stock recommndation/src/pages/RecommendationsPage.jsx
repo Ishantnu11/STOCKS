@@ -390,11 +390,19 @@ export default function RecommendationsPage() {
           quiz_answers: quizAnswers,
         }),
       })
+      if (!res.ok) {
+        throw new Error(`Server returned HTTP ${res.status}: ${res.statusText || 'Failed to generate recommendations'}`)
+      }
       const data = await res.json()
       setRecs(data.recommendations || [])
       setPortfolioAnalysis(data.portfolio_analysis || null)
     } catch (e) {
-      setError('Could not connect to backend. Make sure the FastAPI server is running on port 8000.')
+      console.error('Failed to load recommendations:', e)
+      const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+      const msg = isLocal
+        ? 'Could not connect to backend. Make sure the FastAPI server is running on port 8000.'
+        : `Could not load AI recommendations (${e.message}). Please check backend status or retry.`
+      setError(msg)
     }
     setLoading(false)
   }
@@ -545,8 +553,11 @@ export default function RecommendationsPage() {
 
           {error && (
             <div style={{ background: 'var(--clr-red-lt)', border: '1px solid var(--clr-red-lt)', borderRadius: 'var(--r-md)',
-              padding: '12px 16px', marginBottom: 16, color: 'var(--clr-red)', fontSize: 13 }}>
-              ⚠️ {error}
+              padding: '12px 16px', marginBottom: 16, color: 'var(--clr-red)', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>⚠️ {error}</span>
+              <button className="btn btn-secondary btn-sm" onClick={loadRecs} disabled={loading} style={{ marginLeft: 12, flexShrink: 0 }}>
+                {loading ? 'Retrying…' : '🔄 Retry'}
+              </button>
             </div>
           )}
 
