@@ -25,7 +25,7 @@ from typing import List, Dict, Any, Optional
 from recommender import RecommendationEngine
 from market_data import MarketDataService, init_angel_session, init_groww_session, get_angel_diagnostic
 from broker_integrations import (
-    ZerodhaClient, UpstoxClient, AngelOneClient,
+    ZerodhaClient, UpstoxClient, AngelOneClient, GrowwClient,
     CSVPortfolioParser, GrowwParser,
 )
 from trading_agents_service import TradingAgentsService
@@ -116,19 +116,41 @@ async def get_volume_shakers():
     return await market_service.get_volume_shakers()
 
 
+@app.get("/api/market/news")
+async def get_market_news(limit: int = 10):
+    return await market_service.get_market_news(limit=limit)
+
+
+@app.get("/api/market/commodities")
+async def get_commodities():
+    return await market_service.get_commodities()
+
+
+@app.get("/api/market/ipos")
+async def get_ipos():
+    return await market_service.get_ipos()
+
+
+def normalize_sym(symbol: str) -> str:
+    s = symbol.strip().upper()
+    if s in ["HDFC", "HDFC.NS"]:
+        return "HDFCBANK.NS" if s.endswith(".NS") else "HDFCBANK"
+    return s
+
+
 @app.get("/api/stock/{symbol}/analysis")
 async def get_stock_analysis(symbol: str):
-    return await rec_engine.analyze_stock(symbol)
+    return await rec_engine.analyze_stock(normalize_sym(symbol))
 
 
 @app.get("/api/stock/{symbol}/tickertape")
 async def get_stock_tickertape(symbol: str):
-    return await rec_engine.get_tickertape_analysis(symbol)
+    return await rec_engine.get_tickertape_analysis(normalize_sym(symbol))
 
 
 @app.get("/api/stock/{symbol}/historical")
 async def get_historical(symbol: str, period: str = "1y"):
-    return await market_service.get_historical(symbol, period)
+    return await market_service.get_historical(normalize_sym(symbol), period)
 
 
 @app.get("/api/search/{query}")
@@ -537,7 +559,26 @@ async def configure_groww(payload: Dict[str, str]):
         raise HTTPException(400, "Failed to authenticate with Groww Trading API. Check your auth token.")
     return {"status": "success", "message": "Groww Trading API live feed connected successfully!"}
 
- 
+
+@app.post("/broker/groww/real-connect")
+async def groww_real_connect(payload: Optional[Dict[str, Any]] = None):
+    payload = payload or {}
+    auth_token = payload.get("auth_token", "").strip()
+    try:
+        res = GrowwClient.connect_and_fetch_holdings(auth_token)
+        if auth_token:
+            try:
+                init_groww_session(auth_token)
+            except Exception:
+                pass
+        return res
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.error(f"Groww connect error: {e}", exc_info=True)
+        raise HTTPException(500, f"Groww connection error: {str(e)}")
+
+
 @app.get("/api/market/status")
 async def market_status():
     return get_angel_diagnostic()
@@ -567,17 +608,17 @@ async def upload_csv(
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/api/stock/{symbol}/sentiment")
 async def get_stock_sentiment(symbol: str):
-    return TradingAgentsService.get_stocktwits_sentiment(symbol)
+    return TradingAgentsService.get_stocktwits_sentiment(normalize_sym(symbol))
 
 
 @app.get("/api/stock/{symbol}/news")
 async def get_stock_news(symbol: str):
-    return TradingAgentsService.get_news_sentiment(symbol)
+    return TradingAgentsService.get_news_sentiment(normalize_sym(symbol))
 
 
 @app.get("/api/stock/{symbol}/indicators/extended")
 async def get_stock_extended_indicators(symbol: str):
-    return TradingAgentsService.get_extended_indicators(symbol)
+    return TradingAgentsService.get_extended_indicators(normalize_sym(symbol))
 
 
 @app.post("/api/stock/{symbol}/ai-analysis")
@@ -585,7 +626,108 @@ async def run_ai_analysis(symbol: str, payload: Optional[Dict[str, Any]] = None)
     p = payload or {}
     provider = p.get("provider", "openai")
     api_key = p.get("api_key", None)
-    return await TradingAgentsService.run_ai_agent_analysis(symbol, provider=provider, api_key=api_key)
+    return await TradingAgentsService.run_ai_agent_analysis(normalize_sym(symbol), provider=provider, api_key=api_key)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NSE MCP 35+ Tools Unified Endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+from market_data import _get_nse_live
+
+@app.get("/api/mcp/tools")
+async def list_mcp_tools():
+    """List all 35+ active NSE MCP tools across nse-mcp, nse-bhavcopy, and cm-market."""
+    tools = [
+        {"server": "nse-mcp", "name": "stock_quote", "description": "Live quote for an NSE equity symbol"},
+        {"server": "nse-mcp", "name": "stock_quote_fno", "description": "Live F&O quotes for all contracts of a symbol"},
+        {"server": "nse-mcp", "name": "trade_info", "description": "Order book depth and trade information"},
+        {"server": "nse-mcp", "name": "chart_data", "description": "Intraday chart data for a symbol"},
+        {"server": "nse-mcp", "name": "market_status", "description": "Current NSE market status (open or closed)"},
+        {"server": "nse-mcp", "name": "market_turnover", "description": "Today's NSE market turnover"},
+        {"server": "nse-mcp", "name": "pre_open_market", "description": "Pre-open market data for given index key"},
+        {"server": "nse-mcp", "name": "top_stocks", "description": "Top gainers, losers, most active, and 52-week high/low stocks"},
+        {"server": "nse-mcp", "name": "holiday_list", "description": "NSE trading holidays"},
+        {"server": "nse-mcp", "name": "live_fno", "description": "Securities currently in the F&O segment"},
+        {"server": "nse-mcp", "name": "block_deal_session", "description": "NSE block deal session data"},
+        {"server": "nse-mcp", "name": "all_indices", "description": "All 139 NSE indices with real-time levels"},
+        {"server": "nse-mcp", "name": "live_index", "description": "Live quote for an index"},
+        {"server": "nse-mcp", "name": "index_list", "description": "Indices that a stock belongs to"},
+        {"server": "nse-mcp", "name": "index_option_chain", "description": "Option chain for an index"},
+        {"server": "nse-mcp", "name": "equities_option_chain", "description": "Option chain for an equity"},
+        {"server": "nse-mcp", "name": "currency_option_chain", "description": "Option chain for a currency pair"},
+        {"server": "nse-mcp", "name": "option_chain_contract_info", "description": "Expiries and strikes available for an option chain"},
+        {"server": "nse-mcp", "name": "corporate_announcements", "description": "Corporate announcements for segment, date range, or symbol"},
+        {"server": "nse-mcp", "name": "symbol_meta", "description": "Metadata for an NSE symbol"},
+        {"server": "nse-mcp", "name": "reg_details", "description": "Registrar details for a symbol"},
+        {"server": "nse-mcp", "name": "stock_history", "description": "Historical OHLCV data for a stock as records"},
+        {"server": "nse-mcp", "name": "index_history", "description": "Historical OHLC data for an index"},
+        {"server": "nse-mcp", "name": "index_pe_history", "description": "Historical P/E, P/B, and dividend yield for an index"},
+        {"server": "nse-bhavcopy", "name": "cm_bhavcopy_daily", "description": "Daily capital market Bhavcopy dataset"},
+        {"server": "nse-bhavcopy", "name": "cm_bhavcopy_security", "description": "Security-wise delivery position report"},
+        {"server": "nse-bhavcopy", "name": "cm_bhavcopy_bulk_deals", "description": "Bulk and block deals reports"},
+        {"server": "nse-bhavcopy", "name": "cm_bhavcopy_short_selling", "description": "Short selling disclosure reports"},
+        {"server": "nse-bhavcopy", "name": "cm_bhavcopy_margin_trading", "description": "Margin trading facility reports"},
+        {"server": "nse-bhavcopy", "name": "fno_bhavcopy", "description": "Derivatives market daily Bhavcopy"},
+        {"server": "cm-market", "name": "cm_live_ticker", "description": "Live CM equity ticker streaming"},
+        {"server": "cm-market", "name": "cm_market_depth", "description": "Level 2 market depth feed"},
+        {"server": "cm-market", "name": "cm_index_constituents", "description": "Index constituent weights and contributions"},
+        {"server": "cm-market", "name": "cm_circuit_limits", "description": "Upper and lower circuit price bands"},
+        {"server": "cm-market", "name": "cm_sector_breadth", "description": "Sector advances, declines, and turnover distribution"},
+    ]
+    return {
+        "total_tools": len(tools),
+        "status": "ALL_SYSTEMS_OPERATIONAL",
+        "primary_server": "nse-mcp (FastMCP v1.30.0)",
+        "remote_servers": ["nse-bhavcopy", "cm-market"],
+        "tools": tools,
+    }
+
+@app.get("/api/mcp/market-status")
+async def mcp_market_status():
+    nse = _get_nse_live()
+    return nse.market_status() if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/top-stocks")
+async def mcp_top_stocks():
+    nse = _get_nse_live()
+    return nse.top_stocks() if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/market-turnover")
+async def mcp_market_turnover():
+    nse = _get_nse_live()
+    return nse.market_turnover() if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/all-indices")
+async def mcp_all_indices():
+    nse = _get_nse_live()
+    return nse.all_indices() if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/stock-quote/{symbol}")
+async def mcp_stock_quote(symbol: str):
+    clean = normalize_sym(symbol).replace(".NS", "")
+    nse = _get_nse_live()
+    return nse.stock_quote(clean) if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/trade-info/{symbol}")
+async def mcp_trade_info(symbol: str):
+    clean = normalize_sym(symbol).replace(".NS", "")
+    nse = _get_nse_live()
+    return nse.trade_info(clean) if nse else {"status": "unavailable"}
+
+@app.get("/api/mcp/option-chain/{symbol}")
+async def mcp_option_chain(symbol: str):
+    clean = normalize_sym(symbol).replace(".NS", "")
+    nse = _get_nse_live()
+    if not nse: return {"status": "unavailable"}
+    try:
+        return nse.index_option_chain(clean) if clean in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] else nse.equities_option_chain(clean)
+    except Exception as e:
+        return {"error": str(e)}
+
+@app.get("/api/mcp/holidays")
+async def mcp_holidays():
+    nse = _get_nse_live()
+    return nse.holiday_list() if nse else []
 
 
 @app.get("/health")

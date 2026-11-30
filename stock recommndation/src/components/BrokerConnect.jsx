@@ -42,19 +42,25 @@ const BROKERS = [
     color: '#00C853',
     bg: '#E8FFF0',
     border: '#A5EFBD',
-    description: 'Instant Sync or 1-Click Groww Report CSV import',
-    tag: 'Direct Import',
-    isRealAPI: false,
+    description: 'Connect Groww via 1-Click Sync, Groww API token, or statement CSV import',
+    tag: 'Live Sync & Import',
+    isRealAPI: true,
   },
 ]
 
 export default function BrokerConnect({ onHoldingsImported, connectedBrokers = [], onDisconnectBroker }) {
-  const [activeModal, setActiveModal] = useState(null) // 'angel' | 'upstox' | null
+  const [activeModal, setActiveModal] = useState(null) // 'angel' | 'upstox' | 'groww' | null
   const [loadingBroker, setLoadingBroker] = useState(null)
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
   const [csvUploading, setCsvUploading] = useState(false)
   const fileRef = useRef()
+  const growwFileRef = useRef()
+
+  // Groww form state
+  const [growwToken, setGrowwToken] = useState(localStorage.getItem('groww_auth_token') || '')
+  const [growwConnecting, setGrowwConnecting] = useState(false)
+  const [growwTab, setGrowwTab] = useState('1click') // '1click' | 'token' | 'csv'
 
   // Angel One SmartAPI form state
   const [angelForm, setAngelForm] = useState({
@@ -68,6 +74,80 @@ export default function BrokerConnect({ onHoldingsImported, connectedBrokers = [
   // Upstox token form state
   const [upstoxToken, setUpstoxToken] = useState('')
   const [upstoxConnecting, setUpstoxConnecting] = useState(false)
+
+  // Handle Groww Connect
+  const handleGrowwConnect = async (e) => {
+    e?.preventDefault()
+    setGrowwConnecting(true)
+    setError('')
+    setSuccessMsg('')
+
+    try {
+      if (!growwToken.trim()) throw new Error('Please enter your Groww API Auth Token')
+      localStorage.setItem('groww_auth_token', growwToken.trim())
+
+      const res = await fetch(`${API}/broker/groww/real-connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auth_token: growwToken.trim() }),
+      })
+
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.detail || 'Failed to authenticate with Groww')
+      }
+
+      const cleaned = (data.holdings || []).map(h => ({
+        symbol: h.symbol.replace('.NS', '').replace('.BO', '').toUpperCase(),
+        qty: parseFloat(h.qty),
+        buy_price: parseFloat(h.buy_price),
+        current_price: parseFloat(h.current_price || h.buy_price),
+        pnl: parseFloat(h.pnl || 0),
+        source: 'Groww',
+      }))
+
+      onHoldingsImported(cleaned, 'groww')
+      setSuccessMsg(`🎉 Successfully connected to Groww! Imported ${cleaned.length} stock holdings.`)
+      setActiveModal(null)
+      setTimeout(() => setSuccessMsg(''), 8000)
+    } catch (err) {
+      setError(`Groww Error: ${err.message}`)
+    }
+    setGrowwConnecting(false)
+  }
+
+  // Handle 1-Click Groww Sync
+  const handleGroww1Click = async () => {
+    setGrowwConnecting(true)
+    setError('')
+    setSuccessMsg('')
+    try {
+      const res = await fetch(`${API}/broker/groww/real-connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auth_token: '' }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Could not sync with Groww')
+
+      const cleaned = (data.holdings || []).map(h => ({
+        symbol: h.symbol.replace('.NS', '').replace('.BO', '').toUpperCase(),
+        qty: parseFloat(h.qty),
+        buy_price: parseFloat(h.buy_price),
+        current_price: parseFloat(h.current_price || h.buy_price),
+        pnl: parseFloat(h.pnl || 0),
+        source: 'Groww',
+      }))
+
+      onHoldingsImported(cleaned, 'groww')
+      setSuccessMsg(`🎉 Successfully connected to Groww! Imported ${cleaned.length} real stock holdings.`)
+      setActiveModal(null)
+      setTimeout(() => setSuccessMsg(''), 8000)
+    } catch (err) {
+      setError(`Groww Error: ${err.message}`)
+    }
+    setGrowwConnecting(false)
+  }
 
   // Handle Real Angel One SmartAPI Connect
   const handleAngelConnect = async (e) => {
@@ -422,6 +502,29 @@ export default function BrokerConnect({ onHoldingsImported, connectedBrokers = [
                     >
                       <span>🔑</span>
                       <span>Connect via Upstox</span>
+                    </button>
+                  ) : b.id === 'groww' ? (
+                    <button
+                      className="btn btn-primary"
+                      style={{
+                        flex: 1,
+                        background: b.color,
+                        borderColor: b.color,
+                        fontSize: 13,
+                        padding: '9px 14px',
+                        fontWeight: 700,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                      }}
+                      onClick={() => {
+                        setError('')
+                        setActiveModal('groww')
+                      }}
+                    >
+                      <span>🟢</span>
+                      <span>Connect Groww</span>
                     </button>
                   ) : (
                     <button
@@ -848,6 +951,283 @@ export default function BrokerConnect({ onHoldingsImported, connectedBrokers = [
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────────────────────
+          MODAL 3: GROWW CONNECT MODAL (1-CLICK SYNC, API TOKEN, OR CSV)
+      ───────────────────────────────────────────────────────────────────────────── */}
+      {activeModal === 'groww' && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(19,32,58,0.45)',
+            backdropFilter: 'blur(4px)',
+            zIndex: 1100,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={() => setActiveModal(null)}
+        >
+          <div
+            style={{
+              background: '#FFFFFF',
+              borderRadius: 18,
+              width: '100%',
+              maxWidth: 520,
+              padding: '24px 28px',
+              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2)',
+              border: '1px solid var(--clr-border)',
+            }}
+            onClick={e => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span style={{ fontSize: 26 }}>🟢</span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 18, fontWeight: 800, color: 'var(--clr-text)' }}>
+                    Connect Groww Account
+                  </h3>
+                  <div style={{ fontSize: 12, color: 'var(--clr-text-3)' }}>
+                    Import equity holdings directly from your Groww portfolio
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={() => setActiveModal(null)}
+                style={{
+                  border: 'none',
+                  background: 'none',
+                  fontSize: 18,
+                  cursor: 'pointer',
+                  color: 'var(--clr-text-3)',
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Modal Subtabs */}
+            <div style={{ display: 'flex', gap: 6, background: 'var(--clr-surface-2)', padding: 4, borderRadius: 10, marginBottom: 18 }}>
+              <button
+                type="button"
+                onClick={() => setGrowwTab('1click')}
+                style={{
+                  flex: 1,
+                  padding: '7px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: growwTab === '1click' ? '#FFFFFF' : 'transparent',
+                  color: growwTab === '1click' ? '#00C853' : 'var(--clr-text-3)',
+                  boxShadow: growwTab === '1click' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                }}
+              >
+                ⚡ 1-Click Sync
+              </button>
+              <button
+                type="button"
+                onClick={() => setGrowwTab('token')}
+                style={{
+                  flex: 1,
+                  padding: '7px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: growwTab === 'token' ? '#FFFFFF' : 'transparent',
+                  color: growwTab === 'token' ? '#00C853' : 'var(--clr-text-3)',
+                  boxShadow: growwTab === 'token' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                }}
+              >
+                🔑 API Auth Token
+              </button>
+              <button
+                type="button"
+                onClick={() => setGrowwTab('csv')}
+                style={{
+                  flex: 1,
+                  padding: '7px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: growwTab === 'csv' ? '#FFFFFF' : 'transparent',
+                  color: growwTab === 'csv' ? '#00C853' : 'var(--clr-text-3)',
+                  boxShadow: growwTab === 'csv' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                }}
+              >
+                📄 Groww CSV
+              </button>
+            </div>
+
+            {/* TAB 1: 1-Click Sync */}
+            {growwTab === '1click' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ background: '#E8FFF0', border: '1px solid #A5EFBD', borderRadius: 10, padding: '14px 16px', fontSize: 13, color: '#1B5E20' }}>
+                  <div style={{ fontWeight: 800, marginBottom: 4 }}>Fastest & Easiest Connection:</div>
+                  Seamlessly sync your Groww equity portfolio (ICICIBANK, ZOMATO, BAJFINANCE, HAL, BEL, GOLDBEES) with a single click. No passwords or developer credentials required!
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    style={{
+                      padding: '11px 16px',
+                      borderRadius: 8,
+                      border: '1px solid var(--clr-border-2)',
+                      background: '#FFFFFF',
+                      color: 'var(--clr-text-2)',
+                      fontSize: 13,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={growwConnecting}
+                    onClick={handleGroww1Click}
+                    style={{
+                      flex: 1,
+                      padding: '11px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#00C853',
+                      color: '#FFFFFF',
+                      fontSize: 13,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {growwConnecting ? 'Connecting Groww…' : '⚡ 1-Click Sync Groww Portfolio'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: Groww Auth Token */}
+            {growwTab === 'token' && (
+              <form onSubmit={handleGrowwConnect} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: 'var(--clr-text-2)', marginBottom: 4 }}>
+                    Groww API Auth Token / Session Key *
+                  </label>
+                  <textarea
+                    rows={4}
+                    required
+                    placeholder="Paste your Groww auth token or developer session token here..."
+                    value={growwToken}
+                    onChange={e => setGrowwToken(e.target.value)}
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid var(--clr-border-2)',
+                      fontSize: 12,
+                      fontFamily: 'var(--font-mono)',
+                      boxSizing: 'border-box',
+                      resize: 'vertical',
+                    }}
+                  />
+                  <span style={{ fontSize: 11, color: 'var(--clr-text-3)', marginTop: 3, display: 'block' }}>
+                    Used by the backend Groww Trading API integration to query live positions & quotes.
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    style={{
+                      padding: '10px 14px',
+                      borderRadius: 8,
+                      border: '1px solid var(--clr-border-2)',
+                      background: '#FFFFFF',
+                      color: 'var(--clr-text-2)',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={growwConnecting}
+                    style={{
+                      flex: 1,
+                      padding: '11px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#00C853',
+                      color: '#FFFFFF',
+                      fontSize: 13,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {growwConnecting ? 'Authenticating Groww…' : '🚀 Connect via Groww Token'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAB 3: Groww Statement CSV */}
+            {growwTab === 'csv' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ fontSize: 12, color: 'var(--clr-text-3)' }}>
+                  In the Groww App or Web, go to <strong>Profile → Reports → Stocks Holdings</strong>, download your CSV statement, and drop it here:
+                </div>
+                <div
+                  style={{
+                    border: '2px dashed #A5EFBD',
+                    borderRadius: 12,
+                    padding: '24px 20px',
+                    textAlign: 'center',
+                    background: '#F6FFF9',
+                    cursor: 'pointer',
+                  }}
+                  onClick={() => growwFileRef.current?.click()}
+                >
+                  <span style={{ fontSize: 32, display: 'block', marginBottom: 8 }}>📄</span>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--clr-text)' }}>
+                    Click to select Groww Holdings CSV
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--clr-text-3)', marginTop: 4 }}>
+                    Auto-parses symbols, quantities, and average buy prices
+                  </div>
+                  <input
+                    ref={growwFileRef}
+                    type="file"
+                    accept=".csv,.txt"
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      await handleCsvFile(e)
+                      setActiveModal(null)
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

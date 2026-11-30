@@ -63,7 +63,10 @@ export default function PortfolioPage() {
 
   const analyzePortfolio = async () => {
     const combined = [...portfolio, ...brokerPortfolio]
-    if (!combined.length) return
+    if (!combined.length) {
+      setAnalysis(null)
+      return
+    }
     setAnalyzeLoading(true)
     try {
       const res = await fetch(`${API}/api/portfolio/analyze`, {
@@ -71,7 +74,10 @@ export default function PortfolioPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(combined),
       })
-      setAnalysis(await res.json())
+      const data = await res.json()
+      if (data && !data.error) {
+        setAnalysis(data)
+      }
     } catch (e) { console.error(e) }
     setAnalyzeLoading(false)
   }
@@ -82,6 +88,15 @@ export default function PortfolioPage() {
   }
 
   const allHoldings = [...portfolio, ...brokerPortfolio]
+
+  // Automatically compute portfolio health score when holdings change
+  useEffect(() => {
+    if (allHoldings.length > 0) {
+      analyzePortfolio()
+    } else {
+      setAnalysis(null)
+    }
+  }, [portfolio.length, brokerPortfolio.length])
 
   const totalCurrentValue = allHoldings.reduce((sum, h) => {
     const price = livePrice(h.symbol) || h.buy_price
@@ -258,20 +273,24 @@ export default function PortfolioPage() {
             <>
               <div className="card" style={{ textAlign: 'center', marginBottom: 16 }}>
                 <div className="card-title" style={{ marginBottom: 12 }}>Portfolio Health Score</div>
-                <div style={{ fontSize: 52, fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--clr-primary)' }}>
-                  {analysis.portfolio_score}
+                <div style={{ fontSize: 52, fontWeight: 800, fontFamily: 'var(--font-mono)', color: (analysis.portfolio_score ?? 70) >= 65 ? 'var(--clr-green)' : (analysis.portfolio_score ?? 70) >= 45 ? 'var(--clr-amber)' : 'var(--clr-red)' }}>
+                  {analysis.portfolio_score ?? (100 - (analysis.portfolio_risk_score || 35))}
                 </div>
                 <div style={{ fontSize: 14, color: 'var(--clr-text-3)', marginBottom: 8 }}>
-                  Rating: <strong>{analysis.portfolio_rating}</strong>
+                  Rating: <strong style={{ color: (analysis.portfolio_score ?? 70) >= 65 ? 'var(--clr-green)' : (analysis.portfolio_score ?? 70) >= 45 ? 'var(--clr-amber)' : 'var(--clr-red)' }}>
+                    {analysis.portfolio_rating || analysis.portfolio_risk_label || 'Moderate'}
+                  </strong>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className={`badge ${analysis.concentration_risk === 'Low' ? 'badge-green' : analysis.concentration_risk === 'Medium' ? 'badge-amber' : 'badge-red'}`}>
-                    {analysis.concentration_risk} Concentration Risk
+                  <span className={`badge ${(analysis.concentration_risk || (analysis.top_sector_pct > 35 ? 'High' : 'Low')) === 'Low' ? 'badge-green' : (analysis.concentration_risk || 'Medium') === 'Medium' ? 'badge-amber' : 'badge-red'}`}>
+                    {analysis.concentration_risk || (analysis.top_sector_pct > 35 ? 'High' : 'Low')} Concentration Risk
                   </span>
-                  <span className="badge badge-blue">Diversification: {analysis.diversification_score}%</span>
+                  <span className="badge badge-blue">
+                    Diversification: {analysis.diversification_score ?? Math.max(10, 100 - Math.round(analysis.top_sector_pct || 40))}%
+                  </span>
                 </div>
               </div>
-              <PieChartCard title="Sector Breakdown" data={analysis.sector_breakdown} />
+              <PieChartCard title="Sector Breakdown" data={analysis.sector_breakdown || analysis.sector_allocation} />
               <PieChartCard title="Asset Type" data={analysis.type_breakdown} />
             </>
           )}
