@@ -191,6 +191,7 @@ _CACHE_TTL = 8
 # ─────────────────────────────────────────────────────────────────────────────
 _groww_api: Optional[Any] = None
 _groww_last_session_time: float = 0
+_groww_last_attempt_ts: float = 0
 _groww_last_error: str = "Not initialized"
 _groww_auth_token: str = ""
 
@@ -229,12 +230,16 @@ def init_groww_session(auth_token: str) -> bool:
 
 
 def _check_auto_env_groww():
-    """Auto-connect Groww if environment variable is set."""
-    global _groww_api, _groww_last_session_time
-    if _groww_api and (time.time() - _groww_last_session_time < 3600):
+    """Auto-connect Groww if environment variable is set (with 10-min failure cooldown)."""
+    global _groww_api, _groww_last_session_time, _groww_last_attempt_ts
+    now = time.time()
+    if _groww_api and (now - _groww_last_session_time < 3600):
+        return
+    if now - _groww_last_attempt_ts < 600:
         return
     auth_token = os.getenv("GROWW_AUTH_TOKEN") or os.getenv("GROWW_API_TOKEN")
     if auth_token:
+        _groww_last_attempt_ts = now
         init_groww_session(auth_token)
 
 
@@ -565,20 +570,29 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
     now_ts = int(time.time() * 1000)
     nse = _get_nse_live()
 
+    # Deduplicate clean symbols while preserving original clean name
+    seen_clean = set()
+    deduped = []
+    for sym in symbols:
+        clean = sym.replace("^", "").replace(".NS", "").replace(".BO", "").upper()
+        if clean not in seen_clean:
+            seen_clean.add(clean)
+            deduped.append((sym, clean))
+
     # 1. Try NSELive first (direct NSE data — most reliable)
     if nse:
-        for sym in symbols:
-            clean = sym.replace("^", "").replace(".NS", "").replace(".BO", "")
+        for sym, clean in deduped:
             full_sym = sym if ("." in sym or "^" in sym) else f"{clean}.NS"
+            lookup_sym = "HDFCBANK" if clean == "HDFC" else ("ETERNAL" if clean == "ZOMATO" else ("TMPV" if clean == "TATAMOTORS" else clean))
             try:
-                q = nse.stock_quote(clean)
-                md = q.get("metaData") or {}
-                ti = q.get("tradeInfo") or {}
-                ob = q.get("orderBook") or {}
-                price = float(ob.get("lastPrice") or md.get("closePrice") or md.get("averagePrice") or 0.0)
+                q = nse.stock_quote(lookup_sym)
+                md = (q.get("metaData") or {}) if isinstance(q, dict) else {}
+                ti = (q.get("tradeInfo") or {}) if isinstance(q, dict) else {}
+                ob = (q.get("orderBook") or {}) if isinstance(q, dict) else {}
+                price = float(ti.get("lastPrice") or ob.get("lastPrice") or md.get("closePrice") or md.get("lastPrice") or md.get("averagePrice") or 0.0)
                 if price <= 0:
                     continue
-                prev_close = float(md.get("previousClose") or md.get("basePrice") or price)
+                prev_close = float(md.get("previousClose") or md.get("basePrice") or ti.get("basePrice") or price)
                 change = round(price - prev_close, 2)
                 change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
                 vol = int(ti.get("totalTradedVolume") or 0)

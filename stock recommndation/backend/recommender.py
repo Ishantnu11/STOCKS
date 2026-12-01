@@ -25,7 +25,7 @@ from market_data import _fetch_ticks_combined_sync, REAL_EXCHANGE_PRICES, _get_n
 from trading_agents_service import TradingAgentsService
 
 logger = logging.getLogger(__name__)
-executor = ThreadPoolExecutor(max_workers=10)
+executor = ThreadPoolExecutor(max_workers=28)
 
 # Cache for 5-year historical analysis (symbol -> {data, timestamp})
 _HISTORICAL_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -71,7 +71,7 @@ _SYMBOL_SECTOR_MAP: Dict[str, str] = {
     "TITAN": "Consumer", "ASIANPAINT": "Consumer", "BERGEPAINT": "Consumer", "HAVELLS": "Consumer",
     "TRENT": "Retail", "DMART": "Retail", "PAGEIND": "Textiles",
     # Auto & Ancillaries
-    "MARUTI": "Auto", "TATAMOTORS": "Auto", "EICHERMOT": "Auto", "HEROMOTOCO": "Auto",
+    "MARUTI": "Auto", "TATAMOTORS": "Auto", "TMPV": "Auto", "TMCV": "Auto", "EICHERMOT": "Auto", "HEROMOTOCO": "Auto",
     "M&M": "Auto", "BAJAJ-AUTO": "Auto", "TVSMOTOR": "Auto", "BHARATFORG": "Auto Ancillary",
     "MOTHERSON": "Auto Ancillary", "BOSCHLTD": "Auto Ancillary",
     # Pharma & Healthcare
@@ -91,7 +91,7 @@ _SYMBOL_SECTOR_MAP: Dict[str, str] = {
     "ABB": "Capital Goods", "POLYCAB": "Cables", "KEI": "Cables", "DIXON": "Electronics",
     "ULTRACEMCO": "Cement", "AMBUJACEM": "Cement", "GRASIM": "Cement", "ACC": "Cement",
     # Telecom & Tech
-    "BHARTIARTL": "Telecom", "IDEA": "Telecom", "ZOMATO": "Tech/Food", "NAUKRI": "Tech",
+    "BHARTIARTL": "Telecom", "IDEA": "Telecom", "ZOMATO": "Tech/Food", "ETERNAL": "Tech/Food", "NAUKRI": "Tech",
     "IRCTC": "Travel", "INDIGO": "Aviation",
     # ETFs & Index
     "NIFTYBEES": "Index", "JUNIORBEES": "Index", "SETFNIF50": "Index", "GOLDBEES": "Gold",
@@ -234,7 +234,8 @@ NIFTY_500_UNIVERSE = {
     ],
     # Tier 4 (61-80): High growth, midcap champions, capital goods, defence
     "aggressive": [
-        {"symbol": "TATAMOTORS.NS", "name": "Tata Motors", "type": "Stock", "sector": "Auto", "cap": "Large Cap"},
+        {"symbol": "TMPV.NS", "name": "Tata Motors Passenger Vehicles", "type": "Stock", "sector": "Auto", "cap": "Large Cap"},
+        {"symbol": "TMCV.NS", "name": "Tata Motors Commercial Vehicles", "type": "Stock", "sector": "Auto", "cap": "Large Cap"},
         {"symbol": "BAJFINANCE.NS", "name": "Bajaj Finance", "type": "Stock", "sector": "NBFC", "cap": "Large Cap"},
         {"symbol": "HAL.NS", "name": "Hindustan Aeronautics (HAL)", "type": "Stock", "sector": "Defence", "cap": "Mid Cap"},
         {"symbol": "BEL.NS", "name": "Bharat Electronics (BEL)", "type": "Stock", "sector": "Defence", "cap": "Large Cap"},
@@ -1084,6 +1085,8 @@ class RecommendationEngine:
             clean_sym = "HDFCBANK"
         elif clean_sym == "ZOMATO":
             clean_sym = "ETERNAL"
+        elif clean_sym == "TATAMOTORS":
+            clean_sym = "TMPV"
         full_sym = f"{clean_sym}.NS"
 
         # Check in-memory cache
@@ -1098,7 +1101,7 @@ class RecommendationEngine:
         loop = asyncio.get_event_loop()
 
         def _fetch():
-            live_ticks = _fetch_ticks_combined_sync([clean_sym, full_sym])
+            live_ticks = _fetch_ticks_combined_sync([clean_sym])
             live_tick = live_ticks[0] if live_ticks else {}
 
             t = yf.Ticker(full_sym)
@@ -1123,18 +1126,30 @@ class RecommendationEngine:
             return live_tick, hist, info, recs, fin
 
         try:
-            live_tick, hist, info, recs, fin = await asyncio.wait_for(loop.run_in_executor(executor, _fetch), timeout=6.0)
+            live_tick, hist, info, recs, fin = await asyncio.wait_for(loop.run_in_executor(executor, _fetch), timeout=12.0)
         except Exception as e:
             logger.debug(f"Yahoo 5y fetch timed out or failed for {symbol}: {e}")
             live_tick, hist, info, recs, fin = {}, pd.DataFrame(), {}, None, None
 
         live_p = float(live_tick.get("price") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("price") or REAL_EXCHANGE_PRICES.get(clean_sym, {}).get("price") or 0.0)
         live_pc = float(live_tick.get("prev_close") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("prev_close") or (live_p * 0.995 if live_p else 0.0))
-        live_chg = round(live_p - live_pc, 2) if (live_p and live_pc) else 0.0
-        live_pct = round((live_chg / live_pc * 100), 2) if live_pc else 0.0
+
+        # Guarantee real live price from NSE MCP even if _fetch timed out
+        if live_p <= 0:
+            try:
+                fallback_ticks = await asyncio.wait_for(
+                    loop.run_in_executor(executor, _fetch_ticks_combined_sync, [clean_sym]),
+                    timeout=5.0,
+                )
+                if fallback_ticks:
+                    live_tick = fallback_ticks[0]
+                    live_p = float(live_tick.get("price") or 0.0)
+                    live_pc = float(live_tick.get("prev_close") or (live_p * 0.995 if live_p else 0.0))
+            except Exception:
+                pass
 
         if hist.empty:
-            # Fallback with authentic exchange price
+            # Fallback with authentic exchange price (never cache synthetic 250 fallback)
             real_p = live_p if live_p > 0 else (245.50 if clean_sym == "ZOMATO" else 250.0)
             real_pc = live_pc if live_pc > 0 else (240.00 if clean_sym == "ZOMATO" else round(real_p * 0.994, 2))
             real_chg = round(real_p - real_pc, 2)
@@ -1142,7 +1157,7 @@ class RecommendationEngine:
             result = {
                 "symbol": clean_sym,
                 "full_symbol": full_sym,
-                "name": clean_sym,
+                "name": live_tick.get("company_name") or clean_sym,
                 "current_price": real_p,
                 "prev_close": real_pc,
                 "day_change": real_chg,
@@ -1161,8 +1176,9 @@ class RecommendationEngine:
                 },
                 "sector": _SYMBOL_SECTOR_MAP.get(clean_sym, "Diversified"),
             }
-            _RAW_YF_CACHE[clean_sym] = {"ts": now, "info": info, "recs": recs, "fin": fin, "hist": None}
-            _HISTORICAL_CACHE[clean_sym] = {"data": result, "ts": now}
+            if live_p > 0:
+                _RAW_YF_CACHE[clean_sym] = {"ts": now, "info": info, "recs": recs, "fin": fin, "hist": None}
+                _HISTORICAL_CACHE[clean_sym] = {"data": result, "ts": now}
             return dict(result)
 
         closes = hist["Close"]
@@ -1519,6 +1535,8 @@ class RecommendationEngine:
             clean_sym = "HDFCBANK"
         elif clean_sym == "ZOMATO":
             clean_sym = "ETERNAL"
+        elif clean_sym == "TATAMOTORS":
+            clean_sym = "TMPV"
         
         # 1. Fetch real quote directly from NSELive (NSE MCP)
         nse_quote = None
