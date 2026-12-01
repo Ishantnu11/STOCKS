@@ -390,11 +390,19 @@ export default function RecommendationsPage() {
           quiz_answers: quizAnswers,
         }),
       })
+      if (!res.ok) {
+        const msg = await res.text().catch(() => `HTTP ${res.status}`)
+        throw new Error(`Backend returned ${res.status}: ${msg}`)
+      }
       const data = await res.json()
       setRecs(data.recommendations || [])
       setPortfolioAnalysis(data.portfolio_analysis || null)
     } catch (e) {
-      setError('Could not connect to backend. Make sure the FastAPI server is running on port 8000.')
+      setError(
+        e?.message?.startsWith('Backend returned')
+          ? e.message
+          : 'Could not connect to backend. Make sure the FastAPI server is running on port 8000.'
+      )
     }
     setLoading(false)
   }

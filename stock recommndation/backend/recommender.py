@@ -29,6 +29,7 @@ executor = ThreadPoolExecutor(max_workers=10)
 
 # Cache for 5-year historical analysis (symbol -> {data, timestamp})
 _HISTORICAL_CACHE: Dict[str, Dict[str, Any]] = {}
+_RAW_YF_CACHE: Dict[str, Dict[str, Any]] = {}
 _CACHE_TTL = 3600  # 1 hour cache for 5-year data
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1076,7 +1077,7 @@ class RecommendationEngine:
         tier = get_risk_tier(score)
         return tier["label"]
 
-    async def analyze_stock(self, symbol: str) -> Dict:
+    async def analyze_stock(self, symbol: str, include_extras: bool = False) -> Dict:
         """Fetch 5-year historical data & fundamentals for a stock."""
         clean_sym = symbol.replace(".NS", "").replace(".BO", "").upper()
         if clean_sym == "HDFC":
@@ -1090,19 +1091,16 @@ class RecommendationEngine:
         if clean_sym in _HISTORICAL_CACHE:
             entry = _HISTORICAL_CACHE[clean_sym]
             if now - entry["ts"] < _CACHE_TTL:
-                return entry["data"]
-
-        # 1. Fetch genuine live quote from multi-tier engine
-        live_ticks = _fetch_ticks_combined_sync([clean_sym, full_sym])
-        live_tick = live_ticks[0] if live_ticks else {}
-        live_p = float(live_tick.get("price") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("price") or REAL_EXCHANGE_PRICES.get(clean_sym, {}).get("price") or 0.0)
-        live_pc = float(live_tick.get("prev_close") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("prev_close") or (live_p * 0.995 if live_p else 0.0))
-        live_chg = round(live_p - live_pc, 2) if (live_p and live_pc) else 0.0
-        live_pct = round((live_chg / live_pc * 100), 2) if live_pc else 0.0
+                raw_entry = _RAW_YF_CACHE.get(clean_sym)
+                if not include_extras or (raw_entry and raw_entry.get("recs") is not None and raw_entry.get("fin") is not None):
+                    return dict(entry["data"])
 
         loop = asyncio.get_event_loop()
 
         def _fetch():
+            live_ticks = _fetch_ticks_combined_sync([clean_sym, full_sym])
+            live_tick = live_ticks[0] if live_ticks else {}
+
             t = yf.Ticker(full_sym)
             # Fetch at least past 5 years of historical data
             hist = t.history(period="5y")
@@ -1113,21 +1111,27 @@ class RecommendationEngine:
                 info = t.info or {}
             except Exception:
                 pass
-            try:
-                recs = t.recommendations
-            except Exception:
-                pass
-            try:
-                fin = t.financials
-            except Exception:
-                pass
-            return hist, info, recs, fin
+            if include_extras:
+                try:
+                    recs = t.recommendations
+                except Exception:
+                    pass
+                try:
+                    fin = t.financials
+                except Exception:
+                    pass
+            return live_tick, hist, info, recs, fin
 
         try:
-            hist, info, recs, fin = await asyncio.wait_for(loop.run_in_executor(executor, _fetch), timeout=4.5)
+            live_tick, hist, info, recs, fin = await asyncio.wait_for(loop.run_in_executor(executor, _fetch), timeout=6.0)
         except Exception as e:
             logger.debug(f"Yahoo 5y fetch timed out or failed for {symbol}: {e}")
-            hist, info, recs, fin = pd.DataFrame(), {}, None, None
+            live_tick, hist, info, recs, fin = {}, pd.DataFrame(), {}, None, None
+
+        live_p = float(live_tick.get("price") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("price") or REAL_EXCHANGE_PRICES.get(clean_sym, {}).get("price") or 0.0)
+        live_pc = float(live_tick.get("prev_close") or REAL_EXCHANGE_PRICES.get(full_sym, {}).get("prev_close") or (live_p * 0.995 if live_p else 0.0))
+        live_chg = round(live_p - live_pc, 2) if (live_p and live_pc) else 0.0
+        live_pct = round((live_chg / live_pc * 100), 2) if live_pc else 0.0
 
         if hist.empty:
             # Fallback with authentic exchange price
@@ -1156,13 +1160,10 @@ class RecommendationEngine:
                     "years_analyzed": 5.0,
                 },
                 "sector": _SYMBOL_SECTOR_MAP.get(clean_sym, "Diversified"),
-                "_raw_info": {},
-                "_recs": None,
-                "_financials": None,
-                "_hist": None,
             }
+            _RAW_YF_CACHE[clean_sym] = {"ts": now, "info": info, "recs": recs, "fin": fin, "hist": None}
             _HISTORICAL_CACHE[clean_sym] = {"data": result, "ts": now}
-            return result
+            return dict(result)
 
         closes = hist["Close"]
         volumes = hist["Volume"]
@@ -1194,15 +1195,12 @@ class RecommendationEngine:
             ),
             "expected_returns": h_metrics,
             "sector": _SYMBOL_SECTOR_MAP.get(clean_sym, info.get("sector", fa.get("sector", "Unknown"))),
-            "_raw_info": info,
-            "_recs": recs,
-            "_financials": fin,
-            "_hist": hist,
         }
 
-        # Cache result
+        # Cache result and raw yfinance objects separately (keep result JSON-serializable)
+        _RAW_YF_CACHE[clean_sym] = {"ts": now, "info": info, "recs": recs, "fin": fin, "hist": hist}
         _HISTORICAL_CACHE[clean_sym] = {"data": result, "ts": now}
-        return result
+        return dict(result)
 
     async def generate_recommendations(
         self, risk_score: int, portfolio: List[Dict], quiz_answers: Dict
@@ -1258,19 +1256,46 @@ class RecommendationEngine:
             if portfolio_sectors.get(sec, 0) < target - 0.04
         }
 
-        # ── Analyze Candidates ─────────────────────────────────────────────────
-        tasks = []
+        # ── Analyze Candidates Concurrently ─────────────────────────────────────
+        loop = asyncio.get_event_loop()
+
+        async def _eval_candidate(cand: Dict[str, Any]):
+            sym_clean = cand["symbol"].replace(".NS", "").replace(".BO", "")
+            analysis_coro = self.analyze_stock(sym_clean)
+
+            def _fetch_sentiment():
+                news_d = TradingAgentsService.get_news_sentiment(cand["symbol"])
+                st_d = TradingAgentsService.get_stocktwits_sentiment(cand["symbol"])
+                return st_d, news_d
+
+            sent_coro = asyncio.wait_for(loop.run_in_executor(executor, _fetch_sentiment), timeout=4.0)
+            analysis, sent_res = await asyncio.gather(
+                analysis_coro,
+                sent_coro,
+                return_exceptions=True,
+            )
+            if isinstance(analysis, Exception) or not analysis or "error" in analysis:
+                return None
+            if isinstance(sent_res, Exception):
+                st_data, news_data = {"sentiment": "Neutral", "sentiment_score": 50}, {"overall_sentiment": "Neutral", "total_news": 0}
+            else:
+                st_data, news_data = sent_res
+            return cand, analysis, st_data, news_data
+
+        eval_tasks = []
         for cand in candidates:
             sym_clean = cand["symbol"].replace(".NS", "").replace(".BO", "")
             if sym_clean in held_symbols:
                 continue
-            tasks.append((cand, self.analyze_stock(sym_clean)))
+            eval_tasks.append(_eval_candidate(cand))
+
+        eval_results = await asyncio.gather(*eval_tasks)
 
         analyses = []
-        for cand, coro in tasks:
-            analysis = await coro
-            if not analysis or "error" in analysis:
+        for item in eval_results:
+            if not item:
                 continue
+            cand, analysis, st_data, news_data = item
 
             analysis["name"] = cand.get("name", analysis.get("name", cand["symbol"]))
             analysis["type"] = cand.get("type", "Stock")
@@ -1288,9 +1313,6 @@ class RecommendationEngine:
                 gap_reason = f"Your portfolio is underweight in {cand_sector} ({curr_pct}% vs target {tgt_pct}%)"
 
             # TradingAgents AI Multi-Agent Evaluation
-            st_data = TradingAgentsService.get_stocktwits_sentiment(cand["symbol"])
-            news_data = TradingAgentsService.get_news_sentiment(cand["symbol"])
-            
             ai_bonus = 0
             ai_sentiment_label = "Neutral"
             trader_decision = "HOLD"
@@ -1531,7 +1553,8 @@ class RecommendationEngine:
         live_tick = live_ticks[0] if live_ticks else {}
 
         # Fetch base analysis
-        base = await self.analyze_stock(clean_sym)
+        base = await self.analyze_stock(clean_sym, include_extras=True)
+        raw_yf = _RAW_YF_CACHE.get(clean_sym, {})
 
         price = float(nse_price or live_tick.get("price") or base.get("current_price") or REAL_EXCHANGE_PRICES.get(f"{clean_sym}.NS", {}).get("price") or (245.50 if clean_sym == "ZOMATO" else 250.0))
         prev_close = float(nse_prev or live_tick.get("prev_close") or base.get("prev_close") or REAL_EXCHANGE_PRICES.get(f"{clean_sym}.NS", {}).get("prev_close") or round(price * 0.994, 2))
@@ -1706,10 +1729,10 @@ class RecommendationEngine:
             pe=pe,
             roe=roe,
             rsi=rsi,
-            info=base.get("_raw_info"),
-            recs=base.get("_recs"),
-            financials=base.get("_financials"),
-            hist=base.get("_hist"),
+            info=raw_yf.get("info"),
+            recs=raw_yf.get("recs"),
+            financials=raw_yf.get("fin"),
+            hist=raw_yf.get("hist"),
         )
 
         return {
