@@ -17,6 +17,150 @@ const SCORE_BADGES = {
   'No Red Flags': { bg: 'var(--clr-green-lt)', color: 'var(--clr-green)', border: 'var(--clr-green-lt)' },
 }
 
+const formatInrNum = (v) => {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—'
+  return Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+const formatInrInt = (v) => {
+  if (v === null || v === undefined || Number.isNaN(Number(v)) || Number(v) <= 0) return '—'
+  return Math.round(Number(v)).toLocaleString('en-IN')
+}
+
+function PerformanceRangeBar({
+  title,
+  leftLabel,
+  rightLabel,
+  lowVal,
+  highVal,
+  ltp,
+  leftPct,
+  rightPct,
+  metrics,
+}) {
+  const low = Number(lowVal || 0)
+  const high = Number(highVal || 0)
+  const curr = Number(ltp || low || 0)
+  const rawPos = high > low ? ((curr - low) / (high - low)) * 100 : 50
+  const dotPos = Math.max(2, Math.min(98, rawPos))
+  const pillPos = Math.max(10, Math.min(90, dotPos))
+
+  const renderPctTag = (pctVal) => {
+    if (pctVal === null || pctVal === undefined || Number.isNaN(Number(pctVal))) return null
+    const num = Number(pctVal)
+    const isUp = num >= 0
+    return (
+      <span style={{
+        fontSize: 11,
+        fontWeight: 700,
+        color: isUp ? '#16A34A' : '#DC2626',
+        marginLeft: 6,
+      }}>
+        {Math.abs(num).toFixed(2)}% {isUp ? '↗' : '↘'}
+      </span>
+    )
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--clr-text-2)' }}>
+        {title}
+      </div>
+
+      {/* Labels + Range Bar + Floating LTP Pill */}
+      <div style={{ paddingTop: 26, position: 'relative' }}>
+        {/* Floating LTP Pill */}
+        <div style={{
+          position: 'absolute',
+          top: 0,
+          left: `${pillPos}%`,
+          transform: 'translateX(-50%)',
+          background: '#F59E0B',
+          color: '#FFFFFF',
+          fontSize: 11,
+          fontWeight: 800,
+          padding: '3px 8px',
+          borderRadius: 6,
+          whiteSpace: 'nowrap',
+          boxShadow: '0 2px 6px rgba(245, 158, 11, 0.35)',
+          zIndex: 2,
+          fontFamily: 'var(--font-mono)',
+        }}>
+          {formatInrNum(curr)}
+        </div>
+
+        {/* Dashed connector + dot positioned at exact dotPos */}
+        <div style={{
+          position: 'absolute',
+          top: 22,
+          left: `${dotPos}%`,
+          transform: 'translateX(-50%)',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          zIndex: 2,
+          pointerEvents: 'none',
+        }}>
+          <div style={{ width: 1, height: 18, borderLeft: '1.5px dashed #F59E0B' }} />
+          <div style={{
+            width: 8,
+            height: 8,
+            borderRadius: '50%',
+            background: '#FFFFFF',
+            border: '2px solid #F59E0B',
+            marginTop: -4,
+          }} />
+        </div>
+
+        {/* Low / High Labels */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--clr-text-3)', marginBottom: 8 }}>
+          <span>{leftLabel}</span>
+          <span>{rightLabel}</span>
+        </div>
+
+        {/* Gradient Track */}
+        <div style={{
+          height: 4,
+          borderRadius: 99,
+          background: 'linear-gradient(90deg, #DC2626 0%, #F59E0B 48%, #22C55E 100%)',
+          width: '100%',
+        }} />
+
+        {/* Low / High Numeric Values + % */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--clr-text)', fontFamily: 'var(--font-mono)' }}>
+            {formatInrNum(low)}
+            {renderPctTag(leftPct)}
+          </div>
+          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--clr-text)', fontFamily: 'var(--font-mono)' }}>
+            {formatInrNum(high)}
+            {renderPctTag(rightPct)}
+          </div>
+        </div>
+      </div>
+
+      {/* Metrics 4-Col Grid */}
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+        gap: '14px 12px',
+        paddingTop: 6,
+      }}>
+        {metrics.map((m, idx) => (
+          <div key={idx}>
+            <div style={{ fontSize: 11, color: 'var(--clr-text-3)', marginBottom: 3 }}>
+              {m.label}
+            </div>
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--clr-text)', fontFamily: 'var(--font-mono)' }}>
+              {m.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWatchlist, isInWatchlist }) {
   const [activeTab, setActiveTab] = useState('overview')
   const [chartPeriod, setChartPeriod] = useState('1y')
@@ -38,7 +182,7 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
   const tickInfo = ticks?.[cleanSym] || ticks?.[fullSymbol] || ticks?.[rawSym] || null
   const livePrice = tickInfo?.price || (cleanSym === 'ZOMATO' ? 245.50 : (cleanSym === 'HDFCBANK' ? 874.30 : null))
 
-  // Load Tickertape data
+  // Load Tickertape + Live NSE MCP Performance data
   useEffect(() => {
     if (!cleanSym) return
     setLoading(true)
@@ -46,7 +190,6 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
 
     fetch(`${API}/api/stock/${cleanSym}/tickertape`)
       .then(res => {
-
         if (!res.ok) throw new Error(`Could not load data for ${cleanSym}`)
         return res.json()
       })
@@ -59,7 +202,21 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
         setData(generateClientFallback(cleanSym, livePrice, tickInfo?.prev_close))
         setLoading(false)
       })
-  }, [cleanSym, livePrice])
+  }, [cleanSym])
+
+  // Silent live refresh from NSE MCP every 15s while Overview is open
+  useEffect(() => {
+    if (!cleanSym || activeTab !== 'overview') return
+    const timer = setInterval(() => {
+      fetch(`${API}/api/stock/${cleanSym}/tickertape`)
+        .then(res => (res.ok ? res.json() : null))
+        .then(d => {
+          if (d && d.symbol) setData(d)
+        })
+        .catch(() => {})
+    }, 15000)
+    return () => clearInterval(timer)
+  }, [cleanSym, activeTab])
 
   // Load historical price chart
   useEffect(() => {
@@ -439,6 +596,116 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
                       </div>
                     </div>
                   </div>
+
+                  {/* Performance Card (Live via NSE MCP: Market Today & Historical Performance) */}
+                  {(() => {
+                    const perf = data.performance || {}
+                    const mt = perf.market_today || {}
+                    const histPerf = perf.historical || {}
+                    const liveLtp = tickInfo?.price || perf.ltp || price
+                    const todayLow = mt.low ?? Math.min(liveLtp, prevClose)
+                    const todayHigh = mt.high ?? Math.max(liveLtp, prevClose)
+                    const todayPct = tickInfo?.change_pct ?? mt.day_change_pct ?? dayChangePct
+                    const w52Low = histPerf.week_52_low ?? data.financials?.year_low ?? round(liveLtp * 0.78, 2)
+                    const w52High = histPerf.week_52_high ?? data.financials?.year_high ?? round(liveLtp * 1.18, 2)
+                    const pctFrom52Low = w52Low > 0 ? round(((liveLtp - w52Low) / w52Low) * 100, 2) : (histPerf.pct_from_low ?? 0)
+                    const pctFrom52High = w52High > 0 ? round(((liveLtp - w52High) / w52High) * 100, 2) : (histPerf.pct_from_high ?? 0)
+
+                    return (
+                      <div style={{
+                        border: '1px solid var(--clr-border)',
+                        borderRadius: 16,
+                        padding: '20px 24px',
+                        background: '#FFFFFF',
+                      }}>
+                        <div style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 10,
+                          marginBottom: 18,
+                        }}>
+                          <div style={{
+                            fontSize: 17,
+                            fontWeight: 800,
+                            color: 'var(--clr-text)',
+                            letterSpacing: '-0.3px',
+                          }}>
+                            Performance
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              color: '#15803D',
+                              background: '#DCFCE7',
+                              border: '1px solid #86EFAC',
+                              padding: '3px 10px',
+                              borderRadius: 99,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                            }}>
+                              <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#16A34A', display: 'inline-block' }} />
+                              {perf.source || 'NSE MCP Live'}
+                            </span>
+                            {perf.last_updated && (
+                              <span style={{ fontSize: 11, color: 'var(--clr-text-3)', fontFamily: 'var(--font-mono)' }}>
+                                {perf.last_updated}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
+                          gap: 28,
+                        }}>
+                          <PerformanceRangeBar
+                            title="Market Today"
+                            leftLabel="Today's Low"
+                            rightLabel="Today's High"
+                            lowVal={todayLow}
+                            highVal={todayHigh}
+                            ltp={liveLtp}
+                            leftPct={todayPct}
+                            rightPct={todayPct}
+                            metrics={[
+                              { label: 'Open', value: formatInrNum(mt.open ?? prevClose) },
+                              { label: 'High', value: formatInrNum(todayHigh) },
+                              { label: 'Low', value: formatInrNum(todayLow) },
+                              { label: 'Prev. Close', value: formatInrNum(mt.prev_close ?? prevClose) },
+                              { label: 'Volume', value: formatInrInt(mt.volume ?? tickInfo?.volume) },
+                              { label: 'Avg Price', value: formatInrNum(mt.avg_price ?? liveLtp) },
+                              { label: 'Lower Circuit', value: mt.lower_circuit != null ? formatInrNum(mt.lower_circuit) : (mt.price_band || 'No Band') },
+                              { label: 'Upper Circuit', value: mt.upper_circuit != null ? formatInrNum(mt.upper_circuit) : (mt.price_band || 'No Band') },
+                            ]}
+                          />
+
+                          <PerformanceRangeBar
+                            title="Historical Performance"
+                            leftLabel="52 Week's Low"
+                            rightLabel="52 Week's High"
+                            lowVal={w52Low}
+                            highVal={w52High}
+                            ltp={liveLtp}
+                            leftPct={pctFrom52Low}
+                            rightPct={pctFrom52High}
+                            metrics={[
+                              { label: '1-Year High', value: formatInrNum(histPerf.year_1_high ?? w52High) },
+                              { label: '1-Year Low', value: formatInrNum(histPerf.year_1_low ?? w52Low) },
+                              { label: '3-Year High', value: formatInrNum(histPerf.year_3_high ?? w52High) },
+                              { label: '3-Year Low', value: formatInrNum(histPerf.year_3_low ?? w52Low) },
+                              { label: '5-Year High', value: formatInrNum(histPerf.year_5_high ?? histPerf.year_3_high ?? w52High) },
+                              { label: '5-Year Low', value: formatInrNum(histPerf.year_5_low ?? histPerf.year_3_low ?? w52Low) },
+                            ]}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })()}
 
                   {/* Stock Scorecard Section (Exact Scorecard UI) */}
                   <div style={{
@@ -1255,6 +1522,31 @@ function generateClientFallback(sym, curPrice = null, prevPrice = null) {
         { title: 'Decline in O2C Segment Performance', desc: 'Cyclical petrochemical and refining margins faced regional pricing pressure.' },
         { title: 'Geopolitical & Supply Chain Volatility', desc: 'Episodic shipping lane disruptions influencing inventory holding costs.' },
       ],
+    },
+    performance: {
+      source: 'Market Feed',
+      ltp: p,
+      market_today: {
+        open: pc,
+        high: round(p * 1.015, 2),
+        low: round(p * 0.985, 2),
+        prev_close: pc,
+        volume: 0,
+        avg_price: p,
+        lower_circuit: round(pc * 0.8, 2),
+        upper_circuit: round(pc * 1.2, 2),
+        day_change_pct: pct,
+      },
+      historical: {
+        week_52_high: round(p * 1.25, 2),
+        week_52_low: round(p * 0.78, 2),
+        year_1_high: round(p * 1.25, 2),
+        year_1_low: round(p * 0.78, 2),
+        year_3_high: round(p * 1.38, 2),
+        year_3_low: round(p * 0.65, 2),
+        year_5_high: round(p * 1.48, 2),
+        year_5_low: round(p * 0.52, 2),
+      },
     },
     forecast: {
       revenue_unit: p > 2000 ? '₹ Lakh Cr' : '₹ Cr',

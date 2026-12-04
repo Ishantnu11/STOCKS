@@ -1057,6 +1057,142 @@ def _compute_stock_forecast(
         "analysts": analyst_consensus,
     }
 
+
+def _compute_live_performance(
+    price: float,
+    prev_close: float,
+    nse_quote: dict = None,
+    hist = None,
+) -> dict:
+    """
+    Build Market Today and Historical Performance metrics directly from
+    NSE MCP (NSELive.stock_quote) and 5-year historical OHLC data.
+    """
+    nse_quote = nse_quote if isinstance(nse_quote, dict) else {}
+    md = nse_quote.get("metaData") or {}
+    ti = nse_quote.get("tradeInfo") or {}
+    pi = nse_quote.get("priceInfo") or {}
+
+    ltp = round(float(price or 0.0), 2)
+    pc = round(float(prev_close or md.get("previousClose") or md.get("basePrice") or ltp), 2)
+    open_p = round(float(md.get("open") or pc or ltp), 2)
+    day_high = round(float(md.get("dayHigh") or max(ltp, open_p)), 2)
+    day_low = round(float(md.get("dayLow") or min(ltp, open_p)), 2)
+    if day_high < ltp:
+        day_high = ltp
+    if day_low > ltp or day_low <= 0:
+        day_low = ltp
+
+    avg_price = round(float(md.get("averagePrice") or ltp), 2)
+    volume = int(ti.get("totalTradedVolume") or ti.get("quantitytraded") or 0)
+
+    # Parse price band (lower - upper circuit)
+    lower_circuit = None
+    upper_circuit = None
+    price_band = str(pi.get("priceBand") or "").strip()
+    if "-" in price_band and "no band" not in price_band.lower():
+        parts = price_band.split("-", 1)
+        try:
+            lower_circuit = round(float(parts[0].strip()), 2)
+            upper_circuit = round(float(parts[1].strip()), 2)
+        except Exception:
+            lower_circuit = None
+            upper_circuit = None
+
+    day_chg_pct = round(
+        float(md.get("pChange")) if md.get("pChange") is not None
+        else ((ltp - pc) / pc * 100.0 if pc > 0 else 0.0),
+        2,
+    )
+
+    if day_high > day_low:
+        today_pos_pct = round(max(0.0, min(100.0, (ltp - day_low) / (day_high - day_low) * 100.0)), 2)
+    else:
+        today_pos_pct = 50.0
+
+    # Historical Highs / Lows (52W from NSE MCP, 3Y & 5Y from OHLC history)
+    nse_52h = float(pi.get("yearHigh") or 0.0)
+    nse_52l = float(pi.get("yearLow") or 0.0)
+
+    y1_h, y1_l = nse_52h, nse_52l
+    y3_h, y3_l = 0.0, 0.0
+    y5_h, y5_l = 0.0, 0.0
+
+    if hist is not None and hasattr(hist, "empty") and not hist.empty:
+        try:
+            hi_col = hist["High"] if "High" in hist.columns else hist["Close"]
+            lo_col = hist["Low"] if "Low" in hist.columns else hist["Close"]
+            max_dt = hist.index.max()
+            h1 = hist[hist.index >= (max_dt - pd.Timedelta(days=365))]
+            h3 = hist[hist.index >= (max_dt - pd.Timedelta(days=365 * 3))]
+
+            if y1_h <= 0 and not h1.empty:
+                y1_h = float(hi_col.loc[h1.index].max())
+            if y1_l <= 0 and not h1.empty:
+                y1_l = float(lo_col.loc[h1.index].min())
+
+            y3_h = float(hi_col.loc[h3.index].max()) if not h3.empty else y1_h
+            y3_l = float(lo_col.loc[h3.index].min()) if not h3.empty else y1_l
+            y5_h = float(hi_col.max())
+            y5_l = float(lo_col.min())
+        except Exception:
+            pass
+
+    if y1_h <= 0:
+        y1_h = max(day_high, round(ltp * 1.15, 2))
+    if y1_l <= 0:
+        y1_l = min(day_low, round(ltp * 0.85, 2))
+
+    # Maintain monotonic bounds across timeframes
+    y1_h = round(max(y1_h, day_high, ltp), 2)
+    y1_l = round(min(y1_l, day_low, ltp), 2)
+    y3_h = round(max(y1_h, y3_h), 2)
+    y3_l = round(min(y1_l, y3_l) if y3_l > 0 else y1_l, 2)
+    y5_h = round(max(y3_h, y5_h), 2)
+    y5_l = round(min(y3_l, y5_l) if y5_l > 0 else y3_l, 2)
+
+    pct_from_52w_low = round(((ltp - y1_l) / y1_l * 100.0), 2) if y1_l > 0 else 0.0
+    pct_from_52w_high = round(((ltp - y1_h) / y1_h * 100.0), 2) if y1_h > 0 else 0.0
+
+    if y1_h > y1_l:
+        hist_pos_pct = round(max(0.0, min(100.0, (ltp - y1_l) / (y1_h - y1_l) * 100.0)), 2)
+    else:
+        hist_pos_pct = 50.0
+
+    return {
+        "source": "NSE MCP Live" if nse_quote else "Market Feed",
+        "last_updated": nse_quote.get("lastUpdateTime") or "",
+        "ltp": ltp,
+        "market_today": {
+            "open": open_p,
+            "high": day_high,
+            "low": day_low,
+            "prev_close": pc,
+            "volume": volume,
+            "avg_price": avg_price,
+            "lower_circuit": lower_circuit,
+            "upper_circuit": upper_circuit,
+            "price_band": price_band or "No Band",
+            "day_change_pct": day_chg_pct,
+            "range_position_pct": today_pos_pct,
+        },
+        "historical": {
+            "week_52_high": y1_h,
+            "week_52_low": y1_l,
+            "week_52_high_dt": pi.get("yearHightDt") or pi.get("yearHighDt") or "",
+            "week_52_low_dt": pi.get("yearLowDt") or "",
+            "year_1_high": y1_h,
+            "year_1_low": y1_l,
+            "year_3_high": y3_h,
+            "year_3_low": y3_l,
+            "year_5_high": y5_h,
+            "year_5_low": y5_l,
+            "pct_from_low": pct_from_52w_low,
+            "pct_from_high": pct_from_52w_high,
+            "range_position_pct": hist_pos_pct,
+        },
+    }
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Recommendation Engine Class
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1195,11 +1331,18 @@ class RecommendationEngine:
         combined = max(10, min(98, combined))
 
         current_price = live_p if live_p > 0 else round(float(closes.iloc[-1]), 2)
+        prev_c_val = live_pc if live_pc > 0 else (round(float(closes.iloc[-2]), 2) if len(closes) >= 2 else current_price)
+        day_chg_val = round(float(live_tick.get("change")) if live_tick.get("change") is not None else (current_price - prev_c_val), 2)
+        day_pct_val = round(float(live_tick.get("change_pct")) if live_tick.get("change_pct") is not None else ((day_chg_val / prev_c_val * 100) if prev_c_val else 0.0), 2)
+
         result = {
             "symbol": clean_sym,
             "full_symbol": full_sym,
-            "name": info.get("shortName", clean_sym),
+            "name": live_tick.get("company_name") or info.get("shortName") or clean_sym,
             "current_price": current_price,
+            "prev_close": prev_c_val,
+            "day_change": day_chg_val,
+            "day_change_pct": day_pct_val,
             "technical": ta,
             "fundamental": fa,
             "combined_score": round(combined, 1),
@@ -1210,7 +1353,7 @@ class RecommendationEngine:
                 "Sell"
             ),
             "expected_returns": h_metrics,
-            "sector": _SYMBOL_SECTOR_MAP.get(clean_sym, info.get("sector", fa.get("sector", "Unknown"))),
+            "sector": _SYMBOL_SECTOR_MAP.get(clean_sym) or live_tick.get("sector") or info.get("sector") or fa.get("sector", "Diversified"),
         }
 
         # Cache result and raw yfinance objects separately (keep result JSON-serializable)
@@ -1735,6 +1878,14 @@ class RecommendationEngine:
             {"title": "Regulatory & Environmental Compliance Mandates", "desc": "Transition towards stricter ESG frameworks and evolving domestic regulatory standards requires ongoing compliance capital."},
         ]
 
+        # ── Live Performance (NSE MCP Market Today + Historical High/Low) ──
+        performance_data = _compute_live_performance(
+            price=price,
+            prev_close=prev_close,
+            nse_quote=nse_quote,
+            hist=raw_yf.get("hist"),
+        )
+
         # ── Stock Forecasts (Targets, Projections, Revenue & Analyst Consensus) ──
         forecast_data = _compute_stock_forecast(
             clean_sym=clean_sym,
@@ -1790,6 +1941,7 @@ class RecommendationEngine:
                 "growth_drivers": drivers,
                 "challenges": challenges,
             },
+            "performance": performance_data,
             "forecast": forecast_data,
             "technical": base.get("technical", {}),
             "fundamental": base.get("fundamental", {}),

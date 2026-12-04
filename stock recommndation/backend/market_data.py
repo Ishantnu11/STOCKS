@@ -589,12 +589,13 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
                 md = (q.get("metaData") or {}) if isinstance(q, dict) else {}
                 ti = (q.get("tradeInfo") or {}) if isinstance(q, dict) else {}
                 ob = (q.get("orderBook") or {}) if isinstance(q, dict) else {}
+                si = (q.get("secInfo") or {}) if isinstance(q, dict) else {}
                 price = float(ti.get("lastPrice") or ob.get("lastPrice") or md.get("closePrice") or md.get("lastPrice") or md.get("averagePrice") or 0.0)
                 if price <= 0:
                     continue
                 prev_close = float(md.get("previousClose") or md.get("basePrice") or ti.get("basePrice") or price)
-                change = round(price - prev_close, 2)
-                change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
+                change = round(float(md.get("change")) if md.get("change") is not None else (price - prev_close), 2)
+                change_pct = round(float(md.get("pChange")) if md.get("pChange") is not None else ((change / prev_close * 100) if prev_close else 0.0), 2)
                 vol = int(ti.get("totalTradedVolume") or 0)
                 results.append({
                     "symbol": clean,
@@ -611,6 +612,7 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
                     "source": "NSE Live",
                     "is_live_continuous": True,
                     "company_name": md.get("companyName", ""),
+                    "sector": si.get("sector") or si.get("macro") or "",
                 })
             except Exception as e:
                 logger.debug(f"NSELive quote error for {clean}: {e}")

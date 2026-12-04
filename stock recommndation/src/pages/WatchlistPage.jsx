@@ -41,6 +41,7 @@ export default function WatchlistPage() {
   const [editingItem, setEditingItem] = useState(null)
   const [niftyStocks, setNiftyStocks] = useState([])
   const [stockDetails, setStockDetails] = useState({})
+  const [customTicks, setCustomTicks] = useState({})
 
   // Save to localStorage
   const saveWatchlist = (items) => {
@@ -56,7 +57,7 @@ export default function WatchlistPage() {
       .catch(() => {})
   }, [])
 
-  // Fetch 5-year CAGR and RSI for watchlist items
+  // Fetch 5-year CAGR, RSI, and live NSE quotes (including Day Change) for watchlist items
   useEffect(() => {
     watchlist.forEach(item => {
       if (!stockDetails[item.symbol]) {
@@ -70,6 +71,38 @@ export default function WatchlistPage() {
           .catch(() => {})
       }
     })
+  }, [watchlist])
+
+  // Fetch live NSE MCP quotes (price + day change) for custom watchlist symbols
+  useEffect(() => {
+    if (!watchlist.length) return
+    const fetchCustomQuotes = () => {
+      const missingSyms = watchlist
+        .map(w => w.symbol)
+        .filter(sym => {
+          const clean = sym.replace('.NS', '').replace('.BO', '').toUpperCase()
+          const alias = clean === 'HDFC' ? 'HDFCBANK' : (clean === 'ZOMATO' ? 'ETERNAL' : (clean === 'TATAMOTORS' ? 'TMPV' : clean))
+          return !(ticks[clean] || ticks[alias])
+        })
+      if (!missingSyms.length) return
+      fetch(`${API}/api/market/quotes?symbols=${encodeURIComponent(missingSyms.join(','))}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(res => {
+          if (res?.quotes?.length) {
+            setCustomTicks(prev => {
+              const next = { ...prev }
+              res.quotes.forEach(q => {
+                if (q?.symbol) next[q.symbol] = q
+              })
+              return next
+            })
+          }
+        })
+        .catch(() => {})
+    }
+    fetchCustomQuotes()
+    const timer = setInterval(fetchCustomQuotes, 15000)
+    return () => clearInterval(timer)
   }, [watchlist])
 
   // Add stock to watchlist
@@ -123,8 +156,20 @@ export default function WatchlistPage() {
     setEditingItem(null)
   }
 
-  // Live price helpers
-  const getLive = (sym) => ticks[sym] || null
+  // Live price helpers (check WebSocket ticks + aliases + live NSE customTicks)
+  const getLive = (sym) => {
+    const clean = (sym || '').replace('.NS', '').replace('.BO', '').toUpperCase()
+    const alias = clean === 'HDFC' ? 'HDFCBANK' : (clean === 'ZOMATO' ? 'ETERNAL' : (clean === 'TATAMOTORS' ? 'TMPV' : clean))
+    return ticks[clean] || ticks[alias] || customTicks[clean] || customTicks[alias] || null
+  }
+
+  const getChangePct = (sym) => {
+    const live = getLive(sym)
+    if (live && live.change_pct !== undefined && live.change_pct !== null) return Number(live.change_pct)
+    const d = stockDetails[sym]
+    if (d && d.day_change_pct !== undefined && d.day_change_pct !== null) return Number(d.day_change_pct)
+    return null
+  }
 
   const filteredWatchlist = watchlist
     .filter(item => {
@@ -134,10 +179,10 @@ export default function WatchlistPage() {
     })
     .filter(item => {
       if (filter === 'all') return true
-      const live = getLive(item.symbol)
-      if (!live) return true
-      if (filter === 'gainers') return live.change_pct >= 0
-      if (filter === 'losers') return live.change_pct < 0
+      const chg = getChangePct(item.symbol)
+      if (chg === null) return true
+      if (filter === 'gainers') return chg >= 0
+      if (filter === 'losers') return chg < 0
       return true
     })
 
@@ -258,10 +303,13 @@ export default function WatchlistPage() {
                   const live = getLive(item.symbol)
                   const details = stockDetails[item.symbol]
                   const price = live?.price || details?.current_price || null
-                  const changePct = live?.change_pct ?? 0
-                  const isUp = changePct >= 0
+                  const changePct = getChangePct(item.symbol)
+                  const hasChange = changePct !== null
+                  const isUp = (changePct ?? 0) >= 0
                   const cagr5y = details?.expected_returns?.['5y_cagr']
                   const rating = details?.combined_rating || 'Buy'
+                  const displayName = (item.name && item.name !== item.symbol) ? item.name : (live?.company_name || details?.name || item.symbol)
+                  const displaySector = (item.sector && item.sector !== 'Diversified') ? item.sector : (live?.sector || details?.sector || item.sector || 'Stock')
 
                   // Check if price reached target
                   const targetReached = item.target_price && price && (
@@ -281,7 +329,7 @@ export default function WatchlistPage() {
                               {item.symbol}
                             </div>
                             <div style={{ fontSize: 11, color: 'var(--clr-text-3)' }}>
-                              {item.name || item.symbol} · <span className="badge badge-gray" style={{ fontSize: 9 }}>{item.sector || 'Stock'}</span>
+                              {displayName} · <span className="badge badge-gray" style={{ fontSize: 9 }}>{displaySector}</span>
                             </div>
                           </div>
                         </div>
@@ -292,7 +340,7 @@ export default function WatchlistPage() {
                         </div>
                       </td>
                       <td>
-                        {live ? (
+                        {hasChange ? (
                           <span className={`badge ${isUp ? 'badge-green' : 'badge-red'}`} style={{ fontSize: 11, padding: '2px 8px' }}>
                             {isUp ? '▲ +' : '▼ '}{changePct.toFixed(2)}%
                           </span>

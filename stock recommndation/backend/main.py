@@ -23,7 +23,7 @@ import time
 from typing import List, Dict, Any, Optional
 
 from recommender import RecommendationEngine
-from market_data import MarketDataService, init_angel_session, init_groww_session, get_angel_diagnostic
+from market_data import MarketDataService, init_angel_session, init_groww_session, get_angel_diagnostic, _fetch_ticks_combined_sync
 from broker_integrations import (
     ZerodhaClient, UpstoxClient, AngelOneClient, GrowwClient,
     CSVPortfolioParser, GrowwParser,
@@ -99,6 +99,16 @@ async def websocket_feed(websocket: WebSocket):
 @app.get("/api/market/snapshot")
 async def get_market_snapshot():
     return await market_service.get_market_snapshot()
+
+
+@app.get("/api/market/quotes")
+async def get_custom_quotes(symbols: str = ""):
+    """Fetch live NSE MCP quotes & day changes for a comma-separated list of symbols."""
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not sym_list:
+        return {"quotes": []}
+    ticks = await market_service._run_sync(_fetch_ticks_combined_sync, sym_list[:40])
+    return {"quotes": ticks}
 
 
 @app.get("/api/market/gainers")
