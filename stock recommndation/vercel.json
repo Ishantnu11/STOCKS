@@ -5,7 +5,8 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "includeFiles": "backend/*.py"
+      "includeFiles": "backend/*.py",
+      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,STOCK/**,backend/ds_data/**,backend/reports/**,backend/logs/**,backend/__pycache__/**}"
     }
   },
   "rewrites": [
