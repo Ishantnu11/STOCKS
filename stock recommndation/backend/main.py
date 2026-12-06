@@ -24,7 +24,15 @@ import time
 from typing import List, Dict, Any, Optional
 
 from recommender import RecommendationEngine
-from market_data import MarketDataService, init_angel_session, init_groww_session, get_angel_diagnostic, _fetch_ticks_combined_sync
+from market_data import (
+    MarketDataService,
+    init_angel_session,
+    init_groww_session,
+    init_tapetide_session,
+    get_angel_diagnostic,
+    _fetch_ticks_combined_sync,
+    _call_tapetide_tool_sync,
+)
 from broker_integrations import (
     ZerodhaClient, UpstoxClient, AngelOneClient, GrowwClient,
     CSVPortfolioParser, GrowwParser,
@@ -580,6 +588,30 @@ async def configure_groww(payload: Dict[str, str]):
     return {"status": "success", "message": "Groww Trading API live feed connected successfully!"}
 
 
+@app.post("/api/market/configure-tapetide")
+async def configure_tapetide(payload: Dict[str, str]):
+    token = (payload.get("token") or payload.get("tapetide_token") or "").strip()
+    if not token:
+        raise HTTPException(400, "Missing required field: token (TAPETIDE_TOKEN)")
+    ok = init_tapetide_session(token)
+    if not ok:
+        raise HTTPException(400, "Failed to authenticate with Tapetide NSE/BSE MCP. Check your TAPETIDE_TOKEN.")
+    return {"status": "success", "message": "Tapetide NSE/BSE MCP live feed connected successfully!"}
+
+
+@app.post("/api/mcp/tapetide/call")
+async def call_tapetide_mcp_tool(payload: Dict[str, Any]):
+    tool_name = (payload.get("tool") or "").strip()
+    arguments = payload.get("arguments") or {}
+    if not tool_name:
+        raise HTTPException(400, "Missing required field: tool")
+    res = await market_service._run_sync(_call_tapetide_tool_sync, tool_name, arguments)
+    if res is None:
+        diag = get_angel_diagnostic()
+        raise HTTPException(400, diag.get("tapetide_last_error") or "Tapetide MCP tool call failed")
+    return {"tool": tool_name, "result": res}
+
+
 @app.post("/broker/groww/real-connect")
 async def groww_real_connect(payload: Optional[Dict[str, Any]] = None):
     payload = payload or {}
@@ -693,12 +725,22 @@ async def list_mcp_tools():
         {"server": "cm-market", "name": "cm_index_constituents", "description": "Index constituent weights and contributions"},
         {"server": "cm-market", "name": "cm_circuit_limits", "description": "Upper and lower circuit price bands"},
         {"server": "cm-market", "name": "cm_sector_breadth", "description": "Sector advances, declines, and turnover distribution"},
+        {"server": "tapetide-nse-bse", "name": "get_batch_quotes", "description": "Up to 20 live NSE & BSE stock quotes in a single call"},
+        {"server": "tapetide-nse-bse", "name": "get_stock_quote", "description": "Live NSE/BSE quote, market cap, PE, PB, 52-week range"},
+        {"server": "tapetide-nse-bse", "name": "get_company_profile", "description": "Full overview, technicals (20+ indicators), analyst ratings & peers"},
+        {"server": "tapetide-nse-bse", "name": "get_market_pulse", "description": "FII/DII net flows, Nifty 50 valuations & India VIX"},
+        {"server": "tapetide-nse-bse", "name": "get_fii_dii_detail", "description": "30 days FII/DII cash & F&O participant flows"},
+        {"server": "tapetide-nse-bse", "name": "screen_stocks", "description": "346-ratio fundamental screener across ~8,000 NSE & BSE stocks"},
+        {"server": "tapetide-nse-bse", "name": "screen_stocks_technical", "description": "Real-time RSI, MACD, SMA/EMA, Bollinger & ADX screener"},
+        {"server": "tapetide-nse-bse", "name": "get_financials", "description": "Point-in-time quarterly & annual P&L, balance sheet, cash flow"},
+        {"server": "tapetide-nse-bse", "name": "get_ipo", "description": "IPO timetable, anchor book, GMP, KPIs & peers"},
+        {"server": "tapetide-nse-bse", "name": "market_heatmap", "description": "Constituent heatmap across 36 NSE/BSE indices"},
     ]
     return {
         "total_tools": len(tools),
         "status": "ALL_SYSTEMS_OPERATIONAL",
         "primary_server": "nse-mcp (FastMCP v1.30.0)",
-        "remote_servers": ["nse-bhavcopy", "cm-market"],
+        "remote_servers": ["nse-bhavcopy", "cm-market", "tapetide-nse-bse"],
         "tools": tools,
     }
 

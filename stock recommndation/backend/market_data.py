@@ -187,6 +187,310 @@ _cache_ts: float = 0
 _CACHE_TTL = 8
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Tapetide NSE & BSE MCP Live Feed Client (https://mcp.tapetide.com/mcp)
+# ─────────────────────────────────────────────────────────────────────────────
+TAPETIDE_MCP_URL = os.getenv("TAPETIDE_MCP_URL", "https://mcp.tapetide.com").rstrip("/")
+_tapetide_refresh_token: str = os.getenv("TAPETIDE_TOKEN", "").strip()
+_tapetide_access_token: str = ""
+_tapetide_token_expires_at: float = 0.0
+_tapetide_session_id: str = ""
+_tapetide_last_error: str = "Not configured (set TAPETIDE_TOKEN)"
+_tapetide_cooldown_until: float = 0.0
+_tapetide_quote_cache: Dict[str, Dict] = {}
+_TAPETIDE_CACHE_TTL: float = 15.0  # preserve quota while staying real-time
+
+
+def init_tapetide_session(refresh_token: str) -> bool:
+    """Authenticate with Tapetide NSE/BSE MCP using TAPETIDE_TOKEN."""
+    global _tapetide_refresh_token, _tapetide_access_token, _tapetide_token_expires_at
+    global _tapetide_session_id, _tapetide_last_error, _tapetide_cooldown_until
+
+    token = (refresh_token or "").strip()
+    if not token:
+        _tapetide_last_error = "Missing TAPETIDE_TOKEN"
+        return False
+
+    try:
+        resp = requests.post(
+            f"{TAPETIDE_MCP_URL}/token",
+            data={"grant_type": "refresh_token", "refresh_token": token},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "IndiaStocksAI/2.0"},
+            timeout=10,
+        )
+        if not resp.ok:
+            _tapetide_last_error = f"Token exchange failed ({resp.status_code}): {resp.text[:160]}"
+            _tapetide_cooldown_until = time.time() + 120
+            logger.warning(f"Tapetide MCP auth error: {_tapetide_last_error}")
+            return False
+
+        data = resp.json()
+        access_tok = data.get("access_token", "")
+        if not access_tok:
+            _tapetide_last_error = "Empty access_token from Tapetide /token"
+            _tapetide_cooldown_until = time.time() + 120
+            return False
+
+        _tapetide_refresh_token = token
+        _tapetide_access_token = access_tok
+        expires_in = int(data.get("expires_in") or 3600)
+        _tapetide_token_expires_at = time.time() + max(expires_in - 300, 60)
+        _tapetide_session_id = ""
+        _tapetide_last_error = ""
+        _tapetide_cooldown_until = 0.0
+        logger.info("Tapetide NSE/BSE MCP live session connected successfully!")
+        return True
+    except Exception as e:
+        _tapetide_last_error = str(e)
+        _tapetide_cooldown_until = time.time() + 120
+        logger.warning(f"Tapetide MCP init error: {e}")
+        return False
+
+
+def _ensure_tapetide_access_token() -> Optional[str]:
+    """Return a valid Tapetide access token if TAPETIDE_TOKEN is configured."""
+    global _tapetide_refresh_token
+    now = time.time()
+    if now < _tapetide_cooldown_until:
+        return None
+    env_tok = os.getenv("TAPETIDE_TOKEN", "").strip()
+    if env_tok and env_tok != _tapetide_refresh_token:
+        _tapetide_refresh_token = env_tok
+    if not _tapetide_refresh_token:
+        return None
+    if _tapetide_access_token and now < _tapetide_token_expires_at:
+        return _tapetide_access_token
+    if init_tapetide_session(_tapetide_refresh_token):
+        return _tapetide_access_token
+    return None
+
+
+def _parse_mcp_rpc_response(text: str) -> Optional[Dict[str, Any]]:
+    """Parse JSON-RPC response from standard JSON or SSE data lines."""
+    import json as _json
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            return _json.loads(raw)
+        except Exception:
+            pass
+    last_obj = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("data:"):
+            payload = s[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    last_obj = _json.loads(payload)
+                except Exception:
+                    continue
+    return last_obj
+
+
+def _call_tapetide_tool_sync(tool_name: str, arguments: Dict[str, Any]) -> Optional[Any]:
+    """Execute a Tapetide NSE/BSE MCP tool via HTTPS JSON-RPC."""
+    global _tapetide_session_id, _tapetide_last_error, _tapetide_cooldown_until
+    import json as _json
+
+    access_tok = _ensure_tapetide_access_token()
+    if not access_tok:
+        return None
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {access_tok}",
+        "User-Agent": "IndiaStocksAI/2.0",
+    }
+    if _tapetide_session_id:
+        headers["Mcp-Session-Id"] = _tapetide_session_id
+
+    try:
+        if not _tapetide_session_id:
+            init_resp = requests.post(
+                f"{TAPETIDE_MCP_URL}/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "indiastocks-ai", "version": "2.0.0"},
+                    },
+                },
+                headers=headers,
+                timeout=8,
+            )
+            sid = init_resp.headers.get("Mcp-Session-Id") or init_resp.headers.get("mcp-session-id")
+            if sid:
+                _tapetide_session_id = sid
+                headers["Mcp-Session-Id"] = sid
+
+        call_resp = requests.post(
+            f"{TAPETIDE_MCP_URL}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": int(time.time() * 1000) % 1000000,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+            headers=headers,
+            timeout=12,
+        )
+        if call_resp.status_code in (401, 403):
+            _tapetide_last_error = f"Tapetide HTTP {call_resp.status_code}"
+            _tapetide_cooldown_until = time.time() + 180
+            return None
+        if call_resp.status_code == 429:
+            _tapetide_last_error = "Tapetide rate limit reached"
+            _tapetide_cooldown_until = time.time() + 60
+            return None
+
+        parsed = _parse_mcp_rpc_response(call_resp.text)
+        if not isinstance(parsed, dict):
+            return None
+        result = parsed.get("result") or {}
+        if result.get("isError"):
+            content = result.get("content") or []
+            err_msg = content[0].get("text", "Tapetide error") if content and isinstance(content[0], dict) else "Tapetide error"
+            _tapetide_last_error = str(err_msg)[:180]
+            if "rate limit" in _tapetide_last_error.lower() or "quota" in _tapetide_last_error.lower():
+                _tapetide_cooldown_until = time.time() + 180
+            return None
+
+        _tapetide_last_error = ""
+        if "structuredContent" in result and result["structuredContent"] is not None:
+            return result["structuredContent"]
+
+        content = result.get("content") or []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                txt = item.get("text", "").strip()
+                if txt.startswith("{") or txt.startswith("["):
+                    try:
+                        return _json.loads(txt)
+                    except Exception:
+                        pass
+                return txt
+        return result
+    except Exception as e:
+        _tapetide_last_error = str(e)
+        _tapetide_cooldown_until = time.time() + 60
+        logger.debug(f"Tapetide MCP call notice ({tool_name}): {e}")
+        return None
+
+
+def _normalize_tapetide_quote(raw: Dict[str, Any], clean: str, full_sym: str, now_ts: int) -> Optional[Dict[str, Any]]:
+    """Normalize a quote object returned by Tapetide get_batch_quotes / get_stock_quote."""
+    if not isinstance(raw, dict):
+        return None
+    price = float(
+        raw.get("ltp")
+        or raw.get("last_price")
+        or raw.get("lastPrice")
+        or raw.get("current_price")
+        or raw.get("price")
+        or raw.get("close")
+        or 0.0
+    )
+    if price <= 0:
+        return None
+    prev_close = float(
+        raw.get("prev_close")
+        or raw.get("previous_close")
+        or raw.get("previousClose")
+        or raw.get("close_prev")
+        or price
+    )
+    change = raw.get("change")
+    if change is None:
+        change = price - prev_close
+    change_pct = raw.get("change_pct") or raw.get("pChange") or raw.get("change_percent") or raw.get("pct_change")
+    if change_pct is None:
+        change_pct = (float(change) / prev_close * 100.0) if prev_close else 0.0
+
+    return {
+        "symbol": clean,
+        "full_symbol": full_sym,
+        "price": round(price, 2),
+        "open_price": round(float(raw.get("open") or raw.get("open_price") or 0.0), 2),
+        "high_price": round(float(raw.get("high") or raw.get("day_high") or raw.get("dayHigh") or 0.0), 2),
+        "low_price": round(float(raw.get("low") or raw.get("day_low") or raw.get("dayLow") or 0.0), 2),
+        "prev_close": round(prev_close, 2),
+        "change": round(float(change), 2),
+        "change_pct": round(float(change_pct), 2),
+        "volume": int(raw.get("volume") or raw.get("traded_volume") or raw.get("totalTradedVolume") or 0),
+        "ts": now_ts,
+        "source": "Tapetide NSE/BSE MCP",
+        "is_live_continuous": True,
+        "company_name": raw.get("company_name") or raw.get("name") or "",
+        "sector": raw.get("sector") or raw.get("industry") or "",
+    }
+
+
+def _fetch_tapetide_ticks_sync(symbols: List[str]) -> List[Dict]:
+    """Fetch batch live quotes from Tapetide NSE/BSE MCP (up to 20 per call) with 15s cache."""
+    if not _ensure_tapetide_access_token():
+        return []
+
+    now = time.time()
+    now_ts = int(now * 1000)
+    results: List[Dict] = []
+    to_fetch: List[str] = []
+    sym_meta: Dict[str, str] = {}
+
+    for sym in symbols:
+        if sym.startswith("^"):
+            continue
+        clean = sym.replace(".NS", "").replace(".BO", "").upper()
+        lookup = "HDFCBANK" if clean == "HDFC" else ("ETERNAL" if clean == "ZOMATO" else ("TMPV" if clean == "TATAMOTORS" else clean))
+        full_sym = sym if "." in sym else f"{clean}.NS"
+        sym_meta[lookup] = (clean, full_sym)
+
+        cached = _tapetide_quote_cache.get(lookup)
+        if cached and (now - cached.get("_cached_at", 0) < _TAPETIDE_CACHE_TTL):
+            results.append(cached["tick"])
+        elif lookup not in to_fetch:
+            to_fetch.append(lookup)
+
+    for i in range(0, len(to_fetch), 20):
+        chunk = to_fetch[i:i + 20]
+        res = _call_tapetide_tool_sync("get_batch_quotes", {"symbols": chunk})
+        if not res:
+            continue
+
+        items: List[Dict[str, Any]] = []
+        if isinstance(res, list):
+            items = res
+        elif isinstance(res, dict):
+            if isinstance(res.get("quotes"), list):
+                items = res["quotes"]
+            elif isinstance(res.get("data"), list):
+                items = res["data"]
+            elif isinstance(res.get("results"), list):
+                items = res["results"]
+            else:
+                for k, v in res.items():
+                    if isinstance(v, dict):
+                        v_copy = dict(v)
+                        v_copy.setdefault("symbol", k)
+                        items.append(v_copy)
+
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            r_sym = str(raw.get("symbol") or raw.get("ticker") or "").replace(".NS", "").replace(".BO", "").upper()
+            clean, full_sym = sym_meta.get(r_sym, (r_sym, f"{r_sym}.NS"))
+            tick = _normalize_tapetide_quote(raw, clean, full_sym, now_ts)
+            if tick:
+                _tapetide_quote_cache[r_sym] = {"tick": tick, "_cached_at": now}
+                results.append(tick)
+
+    return results
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Groww Trading API — Global Session
 # ─────────────────────────────────────────────────────────────────────────────
 _groww_api: Optional[Any] = None
@@ -579,9 +883,43 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
             seen_clean.add(clean)
             deduped.append((sym, clean))
 
-    # 1. Try NSELive first (direct NSE data — most reliable)
-    if nse:
-        for sym, clean in deduped:
+    # 1. Fast batch path: NIFTY 500 universe in 1 HTTP call when requesting multiple symbols
+    fetched_clean = set()
+    if nse and len(deduped) > 2:
+        try:
+            universe = _fetch_nifty500_universe_sync()
+            if universe:
+                u_map = {item["symbol"]: item for item in universe if item.get("symbol")}
+                for sym, clean in deduped:
+                    full_sym = sym if ("." in sym or "^" in sym) else f"{clean}.NS"
+                    lookup_sym = "HDFCBANK" if clean == "HDFC" else ("ETERNAL" if clean == "ZOMATO" else ("TMPV" if clean == "TATAMOTORS" else clean))
+                    item = u_map.get(lookup_sym)
+                    if item and float(item.get("price") or 0) > 0:
+                        fetched_clean.add(clean)
+                        results.append({
+                            "symbol": clean,
+                            "full_symbol": full_sym,
+                            "price": round(float(item["price"]), 2),
+                            "open_price": round(float(item.get("open_price") or 0), 2),
+                            "high_price": round(float(item.get("high_price") or 0), 2),
+                            "low_price": round(float(item.get("low_price") or 0), 2),
+                            "prev_close": round(float(item.get("prev_close") or item["price"]), 2),
+                            "change": round(float(item.get("change") or 0), 2),
+                            "change_pct": round(float(item.get("change_pct") or 0), 2),
+                            "volume": int(item.get("volume") or 0),
+                            "ts": now_ts,
+                            "source": "NSE Live (NIFTY 500)",
+                            "is_live_continuous": True,
+                            "company_name": "",
+                            "sector": "",
+                        })
+        except Exception as e:
+            logger.debug(f"NIFTY 500 batch quote lookup notice: {e}")
+
+    # 2. Try NSELive stock_quote for remaining symbols (ETFs, smallcaps, or single-stock lookups)
+    remaining = [(sym, clean) for sym, clean in deduped if clean not in fetched_clean]
+    if nse and remaining:
+        for sym, clean in remaining:
             full_sym = sym if ("." in sym or "^" in sym) else f"{clean}.NS"
             lookup_sym = "HDFCBANK" if clean == "HDFC" else ("ETERNAL" if clean == "ZOMATO" else ("TMPV" if clean == "TATAMOTORS" else clean))
             try:
@@ -751,15 +1089,29 @@ def _fetch_nse_top_stocks_sync() -> Dict:
 # ─────────────────────────────────────────────────────────────────────────────
 def _fetch_ticks_combined_sync(symbols: List[str]) -> List[Dict]:
     """
+    Tier 0: Tapetide NSE/BSE MCP (Fast batch quotes across ~8,000 NSE & BSE stocks, when TAPETIDE_TOKEN is set)
     Tier 1: Groww Trading API (Official Broker Live Exchange Feed)
     Tier 2: Angel One SmartAPI (Real-time Exchange Tick Data)
-    Tier 3: NSE Direct Live Feed (jugaad-data / yfinance)
+    Tier 3: NSE Direct Live Feed (NSE NIFTY 500 batch + NSELive stock_quote / yfinance)
     """
     results_map: Dict[str, Dict] = {}
 
-    # 1. Fetch from Groww Trading API first (primary source)
+    # 0. Try Tapetide NSE/BSE MCP batch feed first if TAPETIDE_TOKEN is configured
     try:
-        groww_ticks = _fetch_groww_ticks_sync(symbols)
+        tapetide_ticks = _fetch_tapetide_ticks_sync(symbols)
+        for t in tapetide_ticks:
+            if t.get("price", 0) > 0:
+                results_map[t["full_symbol"]] = t
+                clean = t.get("symbol", "")
+                if clean:
+                    results_map[clean] = t
+    except Exception as e:
+        logger.debug(f"Tapetide MCP fetch skipped: {e}")
+
+    # 1. Fetch remaining symbols from Groww Trading API
+    try:
+        missing_for_groww = [s for s in symbols if s not in results_map and s.replace("^", "").replace(".NS", "").replace(".BO", "").upper() not in results_map]
+        groww_ticks = _fetch_groww_ticks_sync(missing_for_groww) if missing_for_groww else []
         for t in groww_ticks:
             if t.get("price", 0) > 0:
                 results_map[t["full_symbol"]] = t
@@ -902,8 +1254,12 @@ def get_angel_diagnostic() -> Dict[str, Any]:
     totp = os.getenv("ANGEL_TOTP_KEY", "") or os.getenv("ANGEL_TOTP", "")
     is_6digit = bool(totp and totp.strip().isdigit() and len(totp.strip()) == 6)
     groww_token = os.getenv("GROWW_AUTH_TOKEN", "") or os.getenv("GROWW_API_TOKEN", "")
+    tapetide_tok = os.getenv("TAPETIDE_TOKEN", "") or _tapetide_refresh_token
 
     return {
+        "tapetide_mcp_connected": bool(_tapetide_access_token and time.time() < _tapetide_token_expires_at),
+        "tapetide_env_detected": bool(tapetide_tok),
+        "tapetide_last_error": _tapetide_last_error,
         "groww_status": "Connected (Groww Trading API Live Feed)" if _groww_api else "Not connected",
         "groww_connected": _groww_api is not None,
         "groww_last_error": _groww_last_error,
@@ -918,7 +1274,7 @@ def get_angel_diagnostic() -> Dict[str, Any]:
         },
         "totp_type": "6-digit temporary (Expires in 30s! Must use Secret Key)" if is_6digit else ("Permanent Secret Key" if totp else "Missing"),
         "cached_symbols": len(_price_cache),
-        "data_sources": "Groww + AngelOne + NSE Direct Live Feed (jugaad-data / yfinance)",
+        "data_sources": "Tapetide NSE/BSE MCP + NSE Direct Live Feed (jugaad-data / yfinance) + Groww + AngelOne",
         "nse_live_connected": True,
         "nse_mcp_available": True,
     }
