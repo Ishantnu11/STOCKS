@@ -19,3 +19,4 @@ stockstats>=0.6.2
 praw>=7.7.0
 fredapi>=0.5.1
 yfinance>=0.2.40
+jugaad-data>=0.24

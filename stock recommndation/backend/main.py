@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import List, Dict, Any, Optional
 
@@ -60,9 +61,11 @@ async def tick_broadcaster():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(tick_broadcaster())
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    task = None if is_serverless else asyncio.create_task(tick_broadcaster())
     yield
-    task.cancel()
+    if task is not None:
+        task.cancel()
 
 
 app = FastAPI(title="IndiaStocks AI", version="2.0.0", lifespan=lifespan)
@@ -99,6 +102,13 @@ async def websocket_feed(websocket: WebSocket):
 @app.get("/api/market/snapshot")
 async def get_market_snapshot():
     return await market_service.get_market_snapshot()
+
+
+@app.get("/api/market/live-ticks")
+async def get_live_ticks_http():
+    """HTTP live ticks endpoint for serverless / Vercel deployments without persistent WebSockets."""
+    ticks = await market_service.get_live_ticks()
+    return {"type": "tick", "data": ticks, "ts": int(time.time() * 1000)}
 
 
 @app.get("/api/market/quotes")
@@ -746,25 +756,25 @@ async def health():
 
 
 # --- Static SPA Frontend Mounting (for Render / Docker single-service deployment) ---
-import os
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
-dist_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dist"))
-if not os.path.exists(dist_path):
-    dist_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "dist"))
+if not os.getenv("VERCEL"):
+    dist_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dist"))
+    if not os.path.exists(dist_path):
+        dist_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "dist"))
 
-if os.path.exists(dist_path):
-    assets_dir = os.path.join(dist_path, "assets")
-    if os.path.exists(assets_dir):
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+    if os.path.exists(dist_path):
+        assets_dir = os.path.join(dist_path, "assets")
+        if os.path.exists(assets_dir):
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
-        if full_path.startswith(("api", "broker", "ws", "docs", "openapi.json", "health")):
-            raise HTTPException(404, "Not Found")
-        file_path = os.path.join(dist_path, full_path)
-        if os.path.isfile(file_path):
-            return FileResponse(file_path)
-        return FileResponse(os.path.join(dist_path, "index.html"))
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            if full_path.startswith(("api", "broker", "ws", "docs", "openapi.json", "health")):
+                raise HTTPException(404, "Not Found")
+            file_path = os.path.join(dist_path, full_path)
+            if os.path.isfile(file_path):
+                return FileResponse(file_path)
+            return FileResponse(os.path.join(dist_path, "index.html"))
 

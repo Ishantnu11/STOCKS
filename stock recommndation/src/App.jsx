@@ -8,7 +8,7 @@ import HomePage from './pages/HomePage'
 import WatchlistPage from './pages/WatchlistPage'
 import TickertapeStockModal from './components/TickertapeStockModal'
 import AIConfigModal from './components/AIConfigModal'
-import { getWsUrl } from './config'
+import { API, getWsUrl } from './config'
 import { LayoutDashboard, Activity, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, Bot } from 'lucide-react'
 
 // ─── Global Context ──────────────────────────────────────────────────────────
@@ -16,44 +16,104 @@ export const AppContext = createContext(null)
 
 export function useApp() { return useContext(AppContext) }
 
-// ─── WebSocket Tick Store ─────────────────────────────────────────────────────
+// ─── Live Tick Store (WebSocket + HTTP Serverless Fallback) ───────────────────
 function useTickFeed() {
   const [ticks, setTicks] = useState({})
   const [wsStatus, setWsStatus] = useState('connecting') // 'connected' | 'connecting' | 'disconnected'
   const wsRef = useRef(null)
   const reconnectTimer = useRef(null)
-
-  function connect() {
-    setWsStatus('connecting')
-    try {
-      const ws = new WebSocket(getWsUrl())
-      wsRef.current = ws
-
-      ws.onopen = () => setWsStatus('connected')
-
-      ws.onmessage = (e) => {
-        const msg = JSON.parse(e.data)
-        if (msg.type === 'tick') {
-          setTicks(prev => {
-            const next = { ...prev }
-            msg.data.forEach(t => { next[t.symbol] = t })
-            return next
-          })
-        }
-      }
-
-      ws.onclose = () => {
-        setWsStatus('disconnected')
-        reconnectTimer.current = setTimeout(connect, 3000)
-      }
-
-      ws.onerror = () => ws.close()
-    } catch (_) { setWsStatus('disconnected') }
-  }
+  const pollTimer = useRef(null)
 
   useEffect(() => {
+    let active = true
+    const wsUrl = getWsUrl()
+
+    const fetchHttpTicks = async () => {
+      try {
+        const res = await fetch(`${API}/api/market/live-ticks`)
+        if (!res.ok) return
+        const msg = await res.json()
+        if (!active) return
+        if (Array.isArray(msg?.data) && msg.data.length > 0) {
+          setTicks(prev => {
+            const next = { ...prev }
+            msg.data.forEach(t => { if (t?.symbol) next[t.symbol] = t })
+            return next
+          })
+          setWsStatus('connected')
+        }
+      } catch (_) {
+        if (active && (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)) {
+          setWsStatus('disconnected')
+        }
+      }
+    }
+
+    const startPolling = () => {
+      if (pollTimer.current) return
+      pollTimer.current = setInterval(fetchHttpTicks, 10000)
+    }
+
+    const stopPolling = () => {
+      if (pollTimer.current) {
+        clearInterval(pollTimer.current)
+        pollTimer.current = null
+      }
+    }
+
+    // Immediate HTTP fetch so prices populate right away on initial load
+    fetchHttpTicks()
+
+    if (!wsUrl) {
+      // Vercel / serverless mode: use HTTP live-tick polling
+      startPolling()
+      return () => {
+        active = false
+        stopPolling()
+      }
+    }
+
+    function connect() {
+      if (!active) return
+      setWsStatus(prev => (prev === 'connected' ? 'connected' : 'connecting'))
+      try {
+        const ws = new WebSocket(wsUrl)
+        wsRef.current = ws
+
+        ws.onopen = () => {
+          if (!active) return
+          setWsStatus('connected')
+          stopPolling()
+        }
+
+        ws.onmessage = (e) => {
+          const msg = JSON.parse(e.data)
+          if (msg.type === 'tick' && Array.isArray(msg.data)) {
+            setTicks(prev => {
+              const next = { ...prev }
+              msg.data.forEach(t => { if (t?.symbol) next[t.symbol] = t })
+              return next
+            })
+          }
+        }
+
+        ws.onclose = () => {
+          if (!active) return
+          startPolling()
+          reconnectTimer.current = setTimeout(connect, 5000)
+        }
+
+        ws.onerror = () => ws.close()
+      } catch (_) {
+        startPolling()
+        setWsStatus('disconnected')
+      }
+    }
+
     connect()
     return () => {
+      active = false
+      stopPolling()
       if (wsRef.current) wsRef.current.close()
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
     }
