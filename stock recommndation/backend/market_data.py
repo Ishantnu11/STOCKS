@@ -197,7 +197,7 @@ _tapetide_session_id: str = ""
 _tapetide_last_error: str = "Not configured (set TAPETIDE_TOKEN)"
 _tapetide_cooldown_until: float = 0.0
 _tapetide_quote_cache: Dict[str, Dict] = {}
-_TAPETIDE_CACHE_TTL: float = 15.0  # preserve quota while staying real-time
+_TAPETIDE_CACHE_TTL: float = 60.0  # preserve daily quota while staying fast & accurate
 
 
 def init_tapetide_session(refresh_token: str) -> bool:
