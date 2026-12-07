@@ -52,8 +52,11 @@ async def tick_broadcaster():
     while True:
         try:
             if connected_clients:
-                ticks = await market_service.get_live_ticks()
-                msg = json.dumps({"type": "tick", "data": ticks, "ts": int(time.time() * 1000)})
+                ticks, indices = await asyncio.gather(
+                    market_service.get_live_ticks(),
+                    market_service.get_live_indices(),
+                )
+                msg = json.dumps({"type": "tick", "data": ticks, "indices": indices, "ts": int(time.time() * 1000)})
                 dead = []
                 for ws in connected_clients:
                     try:
@@ -65,7 +68,7 @@ async def tick_broadcaster():
                         connected_clients.remove(ws)
         except Exception as e:
             logger.error(f"Broadcaster error: {e}")
-        await asyncio.sleep(1)
+        await asyncio.sleep(2)
 
 
 @asynccontextmanager
@@ -113,11 +116,20 @@ async def get_market_snapshot():
     return await market_service.get_market_snapshot()
 
 
+@app.get("/api/market/indices")
+async def get_live_indices():
+    indices = await market_service.get_live_indices()
+    return {"indices": indices, "ts": int(time.time() * 1000)}
+
+
 @app.get("/api/market/live-ticks")
 async def get_live_ticks_http():
-    """HTTP live ticks endpoint for serverless / Vercel deployments without persistent WebSockets."""
-    ticks = await market_service.get_live_ticks()
-    return {"type": "tick", "data": ticks, "ts": int(time.time() * 1000)}
+    """HTTP live ticks + indices endpoint for serverless / fallback polling."""
+    ticks, indices = await asyncio.gather(
+        market_service.get_live_ticks(),
+        market_service.get_live_indices(),
+    )
+    return {"type": "tick", "data": ticks, "indices": indices, "ts": int(time.time() * 1000)}
 
 
 @app.get("/api/market/quotes")
@@ -126,7 +138,7 @@ async def get_custom_quotes(symbols: str = "", fresh: bool = False):
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     if not sym_list:
         return {"quotes": []}
-    if fresh and len(sym_list) <= 25:
+    if fresh and len(sym_list) <= 35:
         ticks = await market_service.get_fresh_quotes(sym_list)
         if ticks:
             return {"quotes": ticks, "ts": int(time.time() * 1000)}

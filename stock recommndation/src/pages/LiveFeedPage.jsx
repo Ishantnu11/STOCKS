@@ -14,11 +14,14 @@ function formatVol(v) {
   return v.toLocaleString('en-IN')
 }
 
-function PriceCell({ value, prevValue }) {
-  const up = value >= (prevValue || value)
-  const flashClass = value !== prevValue ? (up ? 'flash-green' : 'flash-red') : ''
+function PriceCell({ value, prevValue, symbol }) {
+  const moved = prevValue !== undefined && value !== undefined && value !== prevValue
+  const up = value >= (prevValue ?? value)
+  const flashClass = moved ? (up ? 'flash-green' : 'flash-red') : ''
   return (
-    <span className={`mono ${flashClass}`} style={{ fontWeight: 700 }}>₹{value?.toFixed(2)}</span>
+    <span key={`${symbol}-${value}`} className={`mono ${flashClass}`} style={{ fontWeight: 700, padding: '2px 4px', borderRadius: 4 }}>
+      ₹{value?.toFixed(2)}
+    </span>
   )
 }
 
@@ -31,7 +34,7 @@ function ChangeCell({ chg, pct }) {
   )
 }
 
-function MarketTable({ title, icon, data, loading, colorKey, onSelectStock }) {
+function MarketTable({ title, icon, data, loading, colorKey, onSelectStock, prevPrices }) {
   return (
     <div className="market-table-wrap">
       <div className="market-table-header">
@@ -61,7 +64,7 @@ function MarketTable({ title, icon, data, loading, colorKey, onSelectStock }) {
             {data.map(s => (
               <tr key={s.symbol} style={{ cursor: 'pointer' }} onClick={() => onSelectStock && onSelectStock(s.symbol)}>
                 <td><span className="mono" style={{ fontWeight: 700, fontSize: 12 }}>{s.symbol}</span></td>
-                <td><PriceCell value={s.price} /></td>
+                <td><PriceCell symbol={s.symbol} value={s.price} prevValue={prevPrices?.[s.symbol]} /></td>
                 <td><ChangeCell chg={s.change} pct={s.change_pct} /></td>
                 {colorKey === 'volume' && <td style={{ fontSize: 11, color: 'var(--clr-text-3)' }}>{formatVol(s.volume)}</td>}
               </tr>
@@ -73,29 +76,34 @@ function MarketTable({ title, icon, data, loading, colorKey, onSelectStock }) {
   )
 }
 
-function IndexBanner({ indices }) {
+function IndexBanner({ indices, prevIdxPrices }) {
   return (
     <div style={{ display: 'flex', gap: 16, marginBottom: 24, flexWrap: 'wrap' }}>
       {indices.map(idx => {
-        const up = idx.change_pct >= 0
+        const up = (idx.change_pct ?? 0) >= 0
+        const sym = idx.symbol?.replace('^', '')
+        const prevP = prevIdxPrices?.[sym]
+        const moved = prevP !== undefined && idx.price !== undefined && prevP !== idx.price
+        const flashCls = moved ? (idx.price > prevP ? 'flash-green' : 'flash-red') : ''
         return (
-          <div key={idx.symbol} style={{
+          <div key={sym} style={{
             background: up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)',
             border: `1px solid ${up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)'}`,
             borderRadius: 'var(--r-lg)',
             padding: '12px 20px',
-            display: 'flex', alignItems: 'center', gap: 16,
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16,
             flex: 1, minWidth: 200,
           }}>
             <div>
-              <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--clr-text-3)' }}>
-                {idx.symbol === 'NSEI' ? 'NIFTY 50' : idx.symbol === 'BSESN' ? 'SENSEX' : idx.symbol === 'NSEBANK' ? 'BANK NIFTY' : idx.symbol}
+              <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--clr-text-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>{sym === 'NSEI' ? 'NIFTY 50' : sym === 'BSESN' ? 'SENSEX' : sym === 'NSEBANK' ? 'BANK NIFTY' : idx.name || sym}</span>
+                <span className="live-dot" style={{ width: 6, height: 6 }} />
               </div>
-              <div style={{ fontSize: 22, fontWeight: 800, fontFamily: 'var(--font-mono)', color: up ? 'var(--clr-green)' : 'var(--clr-red)' }}>
-                {idx.price?.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+              <div key={`${sym}-${idx.price}`} className={flashCls} style={{ fontSize: 22, fontWeight: 800, fontFamily: 'var(--font-mono)', color: up ? 'var(--clr-green)' : 'var(--clr-red)', borderRadius: 4, display: 'inline-block' }}>
+                {idx.price?.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
               <div style={{ fontSize: 12, fontWeight: 600, color: up ? 'var(--clr-green)' : 'var(--clr-red)' }}>
-                {up ? '▲' : '▼'} {Math.abs(idx.change_pct).toFixed(2)}%
+                {up ? '▲' : '▼'} {idx.change !== undefined ? `${idx.change >= 0 ? '+' : ''}${Number(idx.change).toFixed(2)} (` : ''}{Math.abs(idx.change_pct || 0).toFixed(2)}%{idx.change !== undefined ? ')' : ''}
               </div>
             </div>
           </div>
@@ -142,32 +150,43 @@ function TickChart({ ticks }) {
   )
 }
 
-function TickerBoard({ ticks }) {
+function TickerBoard({ ticks, prevPrices, lastTickAt, onSelectStock }) {
   const items = Object.values(ticks)
   if (!items.length) return null
+  const timeStr = lastTickAt ? new Date(lastTickAt).toLocaleTimeString('en-IN') : null
 
   return (
     <div className="card" style={{ marginBottom: 20 }}>
       <div className="card-header">
         <div className="card-title">⚡ Tick-by-Tick Feed</div>
         <span className="badge badge-green" style={{ fontSize: 10 }}>
-          <div className="live-dot" style={{ width: 6, height: 6 }} /> LIVE
+          <div className="live-dot" style={{ width: 6, height: 6 }} /> LIVE{timeStr ? ` · ${timeStr} (4s)` : ''}
         </span>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 8 }}>
         {items.map(t => {
           const up = t.change_pct >= 0
+          const prevP = prevPrices?.[t.symbol]
+          const moved = prevP !== undefined && t.price !== undefined && prevP !== t.price
+          const flashCls = moved ? (t.price > prevP ? 'flash-green' : 'flash-red') : ''
           return (
-            <div key={t.symbol} style={{
-              background: up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)',
-              border: `1px solid ${up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)'}`,
-              borderRadius: 'var(--r-md)',
-              padding: '8px 12px',
-              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-            }}>
+            <div
+              key={t.symbol}
+              onClick={() => onSelectStock && onSelectStock(t.symbol)}
+              style={{
+                background: up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)',
+                border: `1px solid ${up ? 'var(--clr-green-lt)' : 'var(--clr-red-lt)'}`,
+                borderRadius: 'var(--r-md)',
+                padding: '8px 12px',
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                cursor: 'pointer',
+              }}
+            >
               <div>
                 <div style={{ fontSize: 11, fontWeight: 800, fontFamily: 'var(--font-mono)' }}>{t.symbol}</div>
-                <div style={{ fontSize: 13, fontWeight: 700, fontFamily: 'var(--font-mono)' }}>₹{t.price?.toFixed(2)}</div>
+                <div key={`${t.symbol}-${t.price}`} className={flashCls} style={{ fontSize: 13, fontWeight: 700, fontFamily: 'var(--font-mono)', borderRadius: 3 }}>
+                  ₹{t.price?.toFixed(2)}
+                </div>
               </div>
               <span className={`badge ${up ? 'badge-green' : 'badge-red'}`} style={{ fontSize: 10 }}>
                 {up ? '+' : ''}{t.change_pct?.toFixed(2)}%
@@ -181,69 +200,159 @@ function TickerBoard({ ticks }) {
 }
 
 export default function LiveFeedPage() {
-  const { ticks, openStockModal } = useApp()
+  const { ticks, indices: ctxIndices, lastTickAt, openStockModal } = useApp()
   const [gainers, setGainers] = useState([])
   const [losers, setLosers] = useState([])
   const [volume, setVolume] = useState([])
-  const [indices, setIndices] = useState([])
+  const [snapshotIndices, setSnapshotIndices] = useState([])
   const [loading, setLoading] = useState(true)
   const [lastUpdate, setLastUpdate] = useState(null)
+  const prevIdxPricesRef = useRef({})
+  const prevTickPricesRef = useRef({})
+  const prevTablePricesRef = useRef({})
+  const listsRef = useRef({ gainers: [], losers: [], volume: [] })
 
-  const fetchAll = async () => {
-    setLoading(true)
+  useEffect(() => {
+    listsRef.current = { gainers, losers, volume }
+  }, [gainers, losers, volume])
+
+  const fetchAll = async (silent = false) => {
+    if (!silent) setLoading(true)
     try {
-      const [g, l, v, snap] = await Promise.all([
+      const [g, l, v, idxRes] = await Promise.all([
         fetch(`${API}/api/market/gainers`).then(r => r.json()),
         fetch(`${API}/api/market/losers`).then(r => r.json()),
         fetch(`${API}/api/market/volume`).then(r => r.json()),
-        fetch(`${API}/api/market/snapshot`).then(r => r.json()),
+        fetch(`${API}/api/market/indices`).then(r => r.json()),
       ])
-      setGainers(g)
-      setLosers(l)
-      setVolume(v)
-      setIndices(snap.indices || [])
+      if (Array.isArray(g)) setGainers(g)
+      if (Array.isArray(l)) setLosers(l)
+      if (Array.isArray(v)) setVolume(v)
+      if (Array.isArray(idxRes?.indices) && idxRes.indices.length) {
+        setSnapshotIndices(idxRes.indices)
+      }
       setLastUpdate(new Date().toLocaleTimeString('en-IN'))
     } catch (e) {
       console.error('Feed error:', e)
     }
-    setLoading(false)
+    if (!silent) setLoading(false)
   }
 
   useEffect(() => {
-    fetchAll()
-    const interval = setInterval(fetchAll, 30000) // refresh every 30s
-    return () => clearInterval(interval)
+    let active = true
+    fetchAll(false)
+
+    // Fast 4s real-time index refresh
+    const idxTimer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API}/api/market/indices`)
+        if (!res.ok) return
+        const d = await res.json()
+        if (active && Array.isArray(d?.indices) && d.indices.length) {
+          setSnapshotIndices(d.indices)
+          setLastUpdate(new Date().toLocaleTimeString('en-IN'))
+        }
+      } catch (_) {}
+    }, 4000)
+
+    // Fast 5s real-time price refresh for all visible Gainers, Losers & Volume Shakers rows
+    const tableQuoteTimer = setInterval(async () => {
+      const syms = [
+        ...listsRef.current.gainers.map(s => s.symbol),
+        ...listsRef.current.losers.map(s => s.symbol),
+        ...listsRef.current.volume.map(s => s.symbol),
+      ].filter(Boolean)
+      const uniq = [...new Set(syms)].slice(0, 35)
+      if (!uniq.length) return
+      try {
+        const res = await fetch(`${API}/api/market/quotes?symbols=${encodeURIComponent(uniq.join(','))}&fresh=true`)
+        if (!res.ok) return
+        const d = await res.json()
+        if (!active || !Array.isArray(d?.quotes) || !d.quotes.length) return
+        const qMap = {}
+        d.quotes.forEach(q => { if (q?.symbol) qMap[q.symbol] = q })
+        const pMap = { ...prevTablePricesRef.current }
+        ;[...listsRef.current.gainers, ...listsRef.current.losers, ...listsRef.current.volume].forEach(r => {
+          if (r?.symbol && r?.price) pMap[r.symbol] = r.price
+        })
+        prevTablePricesRef.current = pMap
+
+        const mergeList = (list) => list.map(row => {
+          const q = qMap[row.symbol]
+          return q && q.price > 0
+            ? { ...row, price: q.price, change: q.change, change_pct: q.change_pct, volume: q.volume || row.volume }
+            : row
+        })
+        setGainers(mergeList)
+        setLosers(mergeList)
+        setVolume(mergeList)
+        setLastUpdate(new Date().toLocaleTimeString('en-IN'))
+      } catch (_) {}
+    }, 5000)
+
+    // Refresh full NIFTY 500 rankings quietly every 20s
+    const rankTimer = setInterval(() => fetchAll(true), 20000)
+
+    return () => {
+      active = false
+      clearInterval(idxTimer)
+      clearInterval(tableQuoteTimer)
+      clearInterval(rankTimer)
+    }
   }, [])
+
+  const indices = (ctxIndices && ctxIndices.length) ? ctxIndices : snapshotIndices
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      indices.forEach(idx => {
+        if (idx?.price) prevIdxPricesRef.current[idx.symbol?.replace('^', '')] = idx.price
+      })
+    }, 600)
+    return () => clearTimeout(t)
+  }, [indices])
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      Object.values(ticks).forEach(tk => {
+        if (tk?.symbol && tk?.price) prevTickPricesRef.current[tk.symbol] = tk.price
+      })
+    }, 600)
+    return () => clearTimeout(t)
+  }, [ticks])
 
   return (
     <div>
       <div className="page-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
         <div>
           <h1>Live market</h1>
-          <p>Real-time NSE tick data · Top gainers, losers & volume shakers</p>
+          <p>Real-time NSE tick data · Indices (4s), Movers & Tick Feed (4–5s)</p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {lastUpdate && <span style={{ fontSize: 12, color: 'var(--clr-text-3)' }}>Updated: {lastUpdate}</span>}
-          <button className="btn btn-secondary btn-sm" onClick={fetchAll} disabled={loading}>
+          <span className="badge badge-green" style={{ fontSize: 11 }}>
+            <div className="live-dot" style={{ width: 6, height: 6 }} />
+            LIVE{lastUpdate ? ` · ${lastUpdate}` : ''}
+          </span>
+          <button className="btn btn-secondary btn-sm" onClick={() => fetchAll(false)} disabled={loading}>
             {loading ? '⏳' : '🔄'} Refresh
           </button>
         </div>
       </div>
 
       {/* Index banner */}
-      {indices.length > 0 && <IndexBanner indices={indices} />}
+      {indices.length > 0 && <IndexBanner indices={indices} prevIdxPrices={prevIdxPricesRef.current} />}
 
       {/* Live tick board */}
-      <TickerBoard ticks={ticks} />
+      <TickerBoard ticks={ticks} prevPrices={prevTickPricesRef.current} lastTickAt={lastTickAt} onSelectStock={openStockModal} />
 
       {/* Bar chart overview */}
       <TickChart ticks={ticks} />
 
       {/* Three tables */}
       <div className="market-grid">
-        <MarketTable title="Top Gainers" icon="🚀" data={gainers} loading={loading} colorKey="gain" onSelectStock={openStockModal} />
-        <MarketTable title="Top Losers" icon="📉" data={losers} loading={loading} colorKey="loss" onSelectStock={openStockModal} />
-        <MarketTable title="Volume Shakers" icon="🔥" data={volume} loading={loading} colorKey="volume" onSelectStock={openStockModal} />
+        <MarketTable title="Top Gainers" icon="🚀" data={gainers} loading={loading} colorKey="gain" onSelectStock={openStockModal} prevPrices={prevTablePricesRef.current} />
+        <MarketTable title="Top Losers" icon="📉" data={losers} loading={loading} colorKey="loss" onSelectStock={openStockModal} prevPrices={prevTablePricesRef.current} />
+        <MarketTable title="Volume Shakers" icon="🔥" data={volume} loading={loading} colorKey="volume" onSelectStock={openStockModal} prevPrices={prevTablePricesRef.current} />
       </div>
     </div>
   )

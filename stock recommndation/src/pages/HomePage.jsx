@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronRight, Check } from 'lucide-react'
 import { useApp } from '../App'
@@ -29,17 +29,25 @@ function moodFor(pct) {
   return { title: 'A rough day for the market', cls: 'dn' }
 }
 
-function MoodHero({ indices, ticksLive }) {
+function MoodHero({ indices, ticksLive, lastIdxAt, prevIdxPrices }) {
   const nifty = indices.find(i => cleanSym(i.symbol) === 'NSEI')
   const mood = moodFor(nifty?.change_pct)
   const today = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' })
   const up = (nifty?.change_pct ?? 0) >= 0
+  const timeStr = lastIdxAt ? new Date(lastIdxAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null
 
   return (
     <section className="mood-hero" aria-live="polite">
-      <div className="mood-date">
-        {ticksLive && <span className="live-dot" style={{ background: '#6CDB9C' }} />}
-        {today}
+      <div className="mood-date" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          {ticksLive && <span className="live-dot" style={{ background: '#6CDB9C' }} />}
+          {today}
+        </span>
+        {timeStr && (
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#6CDB9C', letterSpacing: '0.02em' }}>
+            ● LIVE · {timeStr} (4s)
+          </span>
+        )}
       </div>
       <h1 className="mood-headline">{mood.title}</h1>
       <p className="mood-sub">
@@ -51,10 +59,13 @@ function MoodHero({ indices, ticksLive }) {
         {(indices.length ? indices : [{ symbol: 'NSEI' }, { symbol: 'BSESN' }, { symbol: 'NSEBANK' }]).map(idx => {
           const sym = cleanSym(idx.symbol)
           const iu = (idx.change_pct ?? 0) >= 0
+          const prevP = prevIdxPrices?.[sym]
+          const moved = prevP !== undefined && idx.price !== undefined && prevP !== idx.price
+          const flashCls = moved ? (idx.price > prevP ? 'flash-green' : 'flash-red') : ''
           return (
             <div className="mood-index" key={sym}>
               <div className="name">{INDEX_NAMES[sym] || sym}</div>
-              <div>
+              <div key={`${sym}-${idx.price}`} className={flashCls} style={{ borderRadius: 4, padding: '1px 3px', margin: '-1px -3px' }}>
                 <span className="val">{idx.price ? fmt(idx.price) : '—'}</span>
                 {idx.change_pct !== undefined && (
                   <span className={`chg ${iu ? 'up' : 'dn'}`}>{iu ? '+' : '−'}{Math.abs(idx.change_pct).toFixed(2)}%</span>
@@ -113,7 +124,7 @@ function Journey({ riskScore, holdings }) {
   )
 }
 
-function MoversTable({ rows, onSelect }) {
+function MoversTable({ rows, onSelect, prevPrices }) {
   if (!rows.length) {
     return (
       <div className="empty-state" style={{ padding: '36px 16px' }}>
@@ -131,6 +142,9 @@ function MoversTable({ rows, onSelect }) {
         <tbody>
           {rows.slice(0, 7).map(s => {
             const up = s.change_pct >= 0
+            const prevP = prevPrices?.[s.symbol]
+            const moved = prevP !== undefined && s.price !== undefined && prevP !== s.price
+            const flashCls = moved ? (s.price > prevP ? 'flash-green' : 'flash-red') : ''
             return (
               <tr key={s.symbol} onClick={() => onSelect(s.symbol)}>
                 <td>
@@ -139,7 +153,11 @@ function MoversTable({ rows, onSelect }) {
                     <span style={{ fontWeight: 600 }}>{s.symbol}</span>
                   </div>
                 </td>
-                <td style={{ textAlign: 'right' }}>₹{fmt(s.price)}</td>
+                <td style={{ textAlign: 'right' }}>
+                  <span key={`${s.symbol}-${s.price}`} className={`mono ${flashCls}`} style={{ padding: '2px 4px', borderRadius: 4 }}>
+                    ₹{fmt(s.price)}
+                  </span>
+                </td>
                 <td style={{ textAlign: 'right' }}>
                   <span className={`badge ${up ? 'badge-green' : 'badge-red'}`}>
                     {up ? '+' : '−'}{Math.abs(s.change_pct).toFixed(2)}%
@@ -155,21 +173,97 @@ function MoversTable({ rows, onSelect }) {
 }
 
 export default function HomePage() {
-  const { ticks, riskScore, portfolio, openStockModal } = useApp()
+  const { ticks, indices: ctxIndices, lastTickAt, riskScore, portfolio, openStockModal } = useApp()
   const navigate = useNavigate()
-  const [snapshot, setSnapshot] = useState(null)
+  const [snapshotIndices, setSnapshotIndices] = useState([])
+  const [lastIdxAt, setLastIdxAt] = useState(null)
   const [gainers, setGainers] = useState([])
   const [losers, setLosers] = useState([])
   const [tab, setTab] = useState('gainers')
+  const prevIdxPricesRef = useRef({})
+  const prevMoverPricesRef = useRef({})
+  const moversRef = useRef({ gainers: [], losers: [] })
+
+  const fetchMovers = async () => {
+    try {
+      const [g, l] = await Promise.all([
+        fetch(`${API}/api/market/gainers`).then(r => r.json()).catch(() => []),
+        fetch(`${API}/api/market/losers`).then(r => r.json()).catch(() => []),
+      ])
+      if (Array.isArray(g) && g.length) setGainers(g)
+      if (Array.isArray(l) && l.length) setLosers(l)
+    } catch (_) {}
+  }
 
   useEffect(() => {
-    const get = (path, set) => fetch(`${API}${path}`).then(r => r.json()).then(d => Array.isArray(d) || d ? set(d) : null).catch(() => {})
-    get('/api/market/snapshot', setSnapshot)
-    get('/api/market/gainers', d => setGainers(Array.isArray(d) ? d : []))
-    get('/api/market/losers', d => setLosers(Array.isArray(d) ? d : []))
+    moversRef.current = { gainers, losers }
+  }, [gainers, losers])
+
+  useEffect(() => {
+    let active = true
+    const fetchIndices = async () => {
+      try {
+        const res = await fetch(`${API}/api/market/indices`)
+        if (!res.ok) return
+        const d = await res.json()
+        if (active && Array.isArray(d?.indices) && d.indices.length) {
+          setSnapshotIndices(d.indices)
+          setLastIdxAt(Date.now())
+        }
+      } catch (_) {}
+    }
+
+    fetchIndices()
+    fetchMovers()
+
+    const idxTimer = setInterval(fetchIndices, 4000)
+    const moverRankTimer = setInterval(fetchMovers, 20000)
+    const moverQuoteTimer = setInterval(async () => {
+      const topSyms = [
+        ...moversRef.current.gainers.slice(0, 7).map(s => s.symbol),
+        ...moversRef.current.losers.slice(0, 7).map(s => s.symbol),
+      ].filter(Boolean)
+      const uniq = [...new Set(topSyms)]
+      if (!uniq.length) return
+      try {
+        const res = await fetch(`${API}/api/market/quotes?symbols=${encodeURIComponent(uniq.join(','))}&fresh=true`)
+        if (!res.ok) return
+        const d = await res.json()
+        if (!active || !Array.isArray(d?.quotes) || !d.quotes.length) return
+        const qMap = {}
+        d.quotes.forEach(q => { if (q?.symbol) qMap[q.symbol] = q })
+        const pMap = { ...prevMoverPricesRef.current }
+        moversRef.current.gainers.slice(0, 7).forEach(s => { if (s.price) pMap[s.symbol] = s.price })
+        moversRef.current.losers.slice(0, 7).forEach(s => { if (s.price) pMap[s.symbol] = s.price })
+        prevMoverPricesRef.current = pMap
+
+        const mergeList = (list) => list.map(row => {
+          const q = qMap[row.symbol]
+          return q && q.price > 0 ? { ...row, price: q.price, change: q.change, change_pct: q.change_pct } : row
+        })
+        setGainers(mergeList)
+        setLosers(mergeList)
+      } catch (_) {}
+    }, 5000)
+
+    return () => {
+      active = false
+      clearInterval(idxTimer)
+      clearInterval(moverRankTimer)
+      clearInterval(moverQuoteTimer)
+    }
   }, [])
 
-  const indices = snapshot?.indices || []
+  const indices = (ctxIndices && ctxIndices.length) ? ctxIndices : snapshotIndices
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      indices.forEach(idx => {
+        if (idx?.price) prevIdxPricesRef.current[cleanSym(idx.symbol)] = idx.price
+      })
+    }, 600)
+    return () => clearTimeout(timer)
+  }, [indices])
+  const effectiveIdxAt = lastTickAt || lastIdxAt
   const tickArr = Object.values(ticks)
   const adv = tickArr.filter(t => t.change_pct > 0).length
   const dec = tickArr.filter(t => t.change_pct < 0).length
@@ -180,7 +274,7 @@ export default function HomePage() {
   return (
     <div>
       <div className="mood">
-        <MoodHero indices={indices} ticksLive={tickArr.length > 0} />
+        <MoodHero indices={indices} ticksLive={tickArr.length > 0 || indices.length > 0} lastIdxAt={effectiveIdxAt} prevIdxPrices={prevIdxPricesRef.current} />
         <Journey riskScore={riskScore} holdings={portfolio.length} />
       </div>
 
@@ -189,14 +283,14 @@ export default function HomePage() {
           <div className="card-header" style={{ padding: '18px 20px 0', marginBottom: 12, flexWrap: 'wrap' }}>
             <div>
               <div className="card-title">Today’s movers</div>
-              <div className="card-subtitle">Biggest moves on the NSE right now</div>
+              <div className="card-subtitle">Biggest moves on the NSE right now · Live 5s prices</div>
             </div>
             <div className="tabs" style={{ marginBottom: 0 }} role="tablist">
               <button role="tab" aria-selected={tab === 'gainers'} className={`tab-btn ${tab === 'gainers' ? 'active' : ''}`} onClick={() => setTab('gainers')}>Gainers</button>
               <button role="tab" aria-selected={tab === 'losers'} className={`tab-btn ${tab === 'losers' ? 'active' : ''}`} onClick={() => setTab('losers')}>Losers</button>
             </div>
           </div>
-          <MoversTable rows={tab === 'gainers' ? gainers : losers} onSelect={openStockModal} />
+          <MoversTable rows={tab === 'gainers' ? gainers : losers} onSelect={openStockModal} prevPrices={prevMoverPricesRef.current} />
           <div style={{ padding: '12px 20px 16px', borderTop: '1px solid var(--clr-border)' }}>
             <button className="btn btn-ghost btn-sm" onClick={() => navigate('/live')}>Open the live market</button>
           </div>

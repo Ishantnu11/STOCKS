@@ -19,6 +19,8 @@ export function useApp() { return useContext(AppContext) }
 // ─── Live Tick Store (WebSocket + HTTP Serverless Fallback) ───────────────────
 function useTickFeed() {
   const [ticks, setTicks] = useState({})
+  const [indices, setIndices] = useState([])
+  const [lastTickAt, setLastTickAt] = useState(null)
   const [wsStatus, setWsStatus] = useState('connecting') // 'connected' | 'connecting' | 'disconnected'
   const wsRef = useRef(null)
   const reconnectTimer = useRef(null)
@@ -28,20 +30,33 @@ function useTickFeed() {
     let active = true
     const wsUrl = getWsUrl()
 
+    const applyPayload = (msg) => {
+      if (!active || !msg) return
+      let updated = false
+      if (Array.isArray(msg.data) && msg.data.length > 0) {
+        setTicks(prev => {
+          const next = { ...prev }
+          msg.data.forEach(t => { if (t?.symbol) next[t.symbol] = t })
+          return next
+        })
+        updated = true
+      }
+      if (Array.isArray(msg.indices) && msg.indices.length > 0) {
+        setIndices(msg.indices)
+        updated = true
+      }
+      if (updated) {
+        setLastTickAt(Date.now())
+        setWsStatus('connected')
+      }
+    }
+
     const fetchHttpTicks = async () => {
       try {
         const res = await fetch(`${API}/api/market/live-ticks`)
         if (!res.ok) return
         const msg = await res.json()
-        if (!active) return
-        if (Array.isArray(msg?.data) && msg.data.length > 0) {
-          setTicks(prev => {
-            const next = { ...prev }
-            msg.data.forEach(t => { if (t?.symbol) next[t.symbol] = t })
-            return next
-          })
-          setWsStatus('connected')
-        }
+        applyPayload(msg)
       } catch (_) {
         if (active && (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)) {
           setWsStatus('disconnected')
@@ -51,7 +66,7 @@ function useTickFeed() {
 
     const startPolling = () => {
       if (pollTimer.current) return
-      pollTimer.current = setInterval(fetchHttpTicks, 10000)
+      pollTimer.current = setInterval(fetchHttpTicks, 4000)
     }
 
     const stopPolling = () => {
@@ -61,7 +76,7 @@ function useTickFeed() {
       }
     }
 
-    // Immediate HTTP fetch so prices populate right away on initial load
+    // Immediate HTTP fetch so prices & indices populate right away on initial load
     fetchHttpTicks()
 
     if (!wsUrl) {
@@ -88,12 +103,8 @@ function useTickFeed() {
 
         ws.onmessage = (e) => {
           const msg = JSON.parse(e.data)
-          if (msg.type === 'tick' && Array.isArray(msg.data)) {
-            setTicks(prev => {
-              const next = { ...prev }
-              msg.data.forEach(t => { if (t?.symbol) next[t.symbol] = t })
-              return next
-            })
+          if (msg.type === 'tick') {
+            applyPayload(msg)
           }
         }
 
@@ -119,7 +130,7 @@ function useTickFeed() {
     }
   }, [])
 
-  return { ticks, wsStatus }
+  return { ticks, indices, lastTickAt, wsStatus }
 }
 
 // ─── Navigation ───────────────────────────────────────────────────────────────
@@ -225,9 +236,12 @@ function BottomNav() {
   )
 }
 
+const TICKER_INDEX_NAMES = { NSEI: 'NIFTY 50', BSESN: 'SENSEX', NSEBANK: 'BANK NIFTY' }
+
 // ─── Top bar with ticker tape ─────────────────────────────────────────────────
-function TickerTape({ ticks, wsStatus, onSelectStock, onOpenAiConfig, onOpenMenu }) {
-  const items = Object.values(ticks)
+function TickerTape({ ticks, indices, wsStatus, onSelectStock, onSelectIndex, onOpenAiConfig, onOpenMenu }) {
+  const idxItems = (indices || []).map(idx => ({ ...idx, _isIndex: true, symbol: idx.symbol?.replace('^', '') }))
+  const items = [...idxItems, ...Object.values(ticks)]
   const doubled = items.length ? [...items, ...items] : []
   const statusLabel = { connected: 'Live', connecting: 'Connecting', disconnected: 'Offline' }
 
@@ -237,21 +251,27 @@ function TickerTape({ ticks, wsStatus, onSelectStock, onOpenAiConfig, onOpenMenu
       <div className="ticker-wrap">
         {doubled.length > 0 ? (
           <div className="ticker-track">
-            {doubled.map((t, i) => (
-              <button
-                key={`${t.symbol}-${i}`}
-                className="ticker-item"
-                onClick={() => onSelectStock && onSelectStock(t.symbol)}
-                title={`Open ${t.symbol} details`}
-                tabIndex={i >= items.length ? -1 : 0}
-              >
-                <span className="ticker-sym">{t.symbol}</span>
-                <span className="ticker-price">₹{t.price?.toFixed(2)}</span>
-                <span className={`ticker-chg ${t.change_pct >= 0 ? 'up' : 'dn'}`}>
-                  {t.change_pct >= 0 ? '+' : '−'}{Math.abs(t.change_pct).toFixed(2)}%
-                </span>
-              </button>
-            ))}
+            {doubled.map((t, i) => {
+              const label = t._isIndex ? (TICKER_INDEX_NAMES[t.symbol] || t.name || t.symbol) : t.symbol
+              const formattedPrice = t._isIndex
+                ? Number(t.price || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                : `₹${t.price?.toFixed(2)}`
+              return (
+                <button
+                  key={`${t.symbol}-${i}`}
+                  className="ticker-item"
+                  onClick={() => t._isIndex ? (onSelectIndex && onSelectIndex()) : (onSelectStock && onSelectStock(t.symbol))}
+                  title={t._isIndex ? `${label} live index` : `Open ${t.symbol} details`}
+                  tabIndex={i >= items.length ? -1 : 0}
+                >
+                  <span className="ticker-sym">{label}</span>
+                  <span className="ticker-price">{formattedPrice}</span>
+                  <span className={`ticker-chg ${t.change_pct >= 0 ? 'up' : 'dn'}`}>
+                    {t.change_pct >= 0 ? '+' : '−'}{Math.abs(t.change_pct || 0).toFixed(2)}%
+                  </span>
+                </button>
+              )
+            })}
           </div>
         ) : (
           <div className="ticker-empty">Live prices appear here once the backend is running.</div>
@@ -272,7 +292,8 @@ function TickerTape({ ticks, wsStatus, onSelectStock, onOpenAiConfig, onOpenMenu
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 export default function App() {
-  const { ticks, wsStatus } = useTickFeed()
+  const { ticks, indices, lastTickAt, wsStatus } = useTickFeed()
+  const navigate = useNavigate()
   const [selectedStock, setSelectedStock] = useState(null)
   const [showAiConfig, setShowAiConfig] = useState(false)
   const [riskScore, setRiskScore] = useState(() => {
@@ -307,6 +328,8 @@ export default function App() {
   return (
     <AppContext.Provider value={{
       ticks,
+      indices,
+      lastTickAt,
       riskScore,
       saveRiskScore,
       portfolio,
@@ -320,8 +343,10 @@ export default function App() {
         <div className="main-content">
           <TickerTape
             ticks={ticks}
+            indices={indices}
             wsStatus={wsStatus}
             onSelectStock={openStockModal}
+            onSelectIndex={() => navigate('/live')}
             onOpenAiConfig={() => setShowAiConfig(true)}
             onOpenMenu={() => setMenuOpen(true)}
           />

@@ -186,6 +186,10 @@ _price_cache: Dict[str, Dict] = {}
 _cache_ts: float = 0
 _CACHE_TTL = 4
 
+_index_cache: List[Dict] = []
+_index_cache_ts: float = 0
+_INDEX_CACHE_TTL = 3
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Tapetide NSE & BSE MCP Live Feed Client (https://mcp.tapetide.com/mcp)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -868,20 +872,26 @@ def _get_nse_live():
     return None
 
 
-_yahoo_rt_session: Optional[requests.Session] = None
+import threading
+from requests.adapters import HTTPAdapter
+
+_yahoo_rt_local = threading.local()
 
 def _get_yahoo_rt_session() -> requests.Session:
-    global _yahoo_rt_session
-    if _yahoo_rt_session is None:
+    s = getattr(_yahoo_rt_local, "session", None)
+    if s is None:
         s = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
         s.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "Accept": "application/json",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
         })
-        _yahoo_rt_session = s
-    return _yahoo_rt_session
+        _yahoo_rt_local.session = s
+    return s
 
 
 _YAHOO_SYMBOL_ALIASES = {
@@ -1135,73 +1145,103 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
 
 
 def _fetch_nse_indices_sync() -> List[Dict]:
-    """PRIMARY: Fetch live NIFTY 50, SENSEX, BANK NIFTY indices from NSE India."""
-    results = []
-    nse = _get_nse_live()
+    """PRIMARY: Real-time second-by-second NIFTY 50, NIFTY BANK, SENSEX indices (Yahoo RT -> NSE fallback)."""
+    index_meta = [
+        ("^NSEI", "NSEI", "NIFTY 50", "NSE"),
+        ("^NSEBANK", "NSEBANK", "NIFTY BANK", "NSE"),
+        ("^BSESN", "BSESN", "SENSEX", "BSE"),
+    ]
+    by_clean: Dict[str, Dict] = {}
 
-    # NSELive index data (direct from NSE)
-    if nse:
-        index_map = [
-            ("NIFTY 50", "NSEI", "NSE"),
-            ("NIFTY BANK", "NSEBANK", "NSE"),
-        ]
-        for idx_name, clean_sym, exchange in index_map:
-            try:
-                data = nse.live_index(idx_name)
-                rows = data.get("data") or []
-                # First element is the index itself
-                d = rows[0] if rows else {}
-                price = float(d.get("lastPrice") or 0.0)
-                if price <= 0:
-                    continue
-                prev_close = float(d.get("previousClose") or price)
-                change = round(price - prev_close, 2)
-                pct = round((change / prev_close * 100), 2) if prev_close else 0.0
-                results.append({
+    # 1. Sub-second real-time index ticks via Yahoo Finance v8 (~0.4-0.6s total)
+    try:
+        rt_items = _fetch_yahoo_realtime_sync([m[0] for m in index_meta])
+        meta_lookup = {m[1]: m for m in index_meta}
+        for item in rt_items:
+            c = item.get("symbol", "")
+            if c in meta_lookup and float(item.get("price") or 0) > 0:
+                full_sym, clean_sym, idx_name, exchange = meta_lookup[c]
+                by_clean[clean_sym] = {
                     "symbol": clean_sym,
-                    "full_symbol": f"^{clean_sym}",
+                    "full_symbol": full_sym,
                     "name": idx_name,
                     "exchange": exchange,
-                    "price": round(price, 2),
-                    "prev_close": round(prev_close, 2),
-                    "change": change,
-                    "change_pct": pct,
-                    "open": float(d.get("open") or 0),
-                    "dayHigh": float(d.get("dayHigh") or 0),
-                    "dayLow": float(d.get("dayLow") or 0),
-                    "volume": int(d.get("totalTradedVolume") or 0),
-                    "source": "NSE Live",
-                })
-            except Exception as e:
-                logger.debug(f"NSELive index error for {idx_name}: {e}")
+                    "price": round(float(item["price"]), 2),
+                    "prev_close": round(float(item.get("prev_close") or item["price"]), 2),
+                    "change": round(float(item.get("change") or 0), 2),
+                    "change_pct": round(float(item.get("change_pct") or 0), 2),
+                    "open": round(float(item.get("open_price") or 0), 2),
+                    "dayHigh": round(float(item.get("high_price") or 0), 2),
+                    "dayLow": round(float(item.get("low_price") or 0), 2),
+                    "volume": int(item.get("volume") or 0),
+                    "ts": item.get("ts") or int(time.time() * 1000),
+                    "market_time": item.get("market_time") or 0,
+                    "source": "Index Real-Time",
+                }
+    except Exception as e:
+        logger.debug(f"Yahoo RT index fetch error: {e}")
 
-    # For SENSEX, use yfinance as BSE is not on NSELive
-    if YFINANCE_AVAILABLE:
-        found_names = {r["name"] for r in results}
-        if "SENSEX" not in found_names:
-            try:
-                t = yf.Ticker("^BSESN")
-                info = t.fast_info
-                price = round(float(info.last_price or 0), 2)
-                if price > 0:
-                    prev_close = round(float(info.previous_close or price), 2)
+    # 2. NSELive fallback only for missing NSE indices
+    missing_nse = [(idx_name, clean_sym, exchange) for _, clean_sym, idx_name, exchange in index_meta if clean_sym not in by_clean and exchange == "NSE"]
+    if missing_nse:
+        nse = _get_nse_live()
+        if nse:
+            for idx_name, clean_sym, exchange in missing_nse:
+                try:
+                    data = nse.live_index(idx_name)
+                    rows = data.get("data") or []
+                    d = rows[0] if rows else {}
+                    price = float(d.get("lastPrice") or 0.0)
+                    if price <= 0:
+                        continue
+                    prev_close = float(d.get("previousClose") or price)
                     change = round(price - prev_close, 2)
-                    change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
-                    results.append({
-                        "symbol": "BSESN",
-                        "full_symbol": "^BSESN",
-                        "name": "SENSEX",
-                        "exchange": "BSE",
-                        "price": price,
-                        "prev_close": prev_close,
+                    pct = round((change / prev_close * 100), 2) if prev_close else 0.0
+                    by_clean[clean_sym] = {
+                        "symbol": clean_sym,
+                        "full_symbol": f"^{clean_sym}",
+                        "name": idx_name,
+                        "exchange": exchange,
+                        "price": round(price, 2),
+                        "prev_close": round(prev_close, 2),
                         "change": change,
-                        "change_pct": change_pct,
-                        "source": "BSE Live",
-                    })
-            except Exception as e:
-                logger.debug(f"yfinance SENSEX error: {e}")
+                        "change_pct": pct,
+                        "open": float(d.get("open") or 0),
+                        "dayHigh": float(d.get("dayHigh") or 0),
+                        "dayLow": float(d.get("dayLow") or 0),
+                        "volume": int(d.get("totalTradedVolume") or 0),
+                        "ts": int(time.time() * 1000),
+                        "source": "NSE Live",
+                    }
+                except Exception as e:
+                    logger.debug(f"NSELive index error for {idx_name}: {e}")
 
-    return results
+    # 3. yfinance fallback for SENSEX if still missing
+    if "BSESN" not in by_clean and YFINANCE_AVAILABLE:
+        try:
+            t = yf.Ticker("^BSESN")
+            info = t.fast_info
+            price = round(float(info.last_price or 0), 2)
+            if price > 0:
+                prev_close = round(float(info.previous_close or price), 2)
+                change = round(price - prev_close, 2)
+                change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
+                by_clean["BSESN"] = {
+                    "symbol": "BSESN",
+                    "full_symbol": "^BSESN",
+                    "name": "SENSEX",
+                    "exchange": "BSE",
+                    "price": price,
+                    "prev_close": prev_close,
+                    "change": change,
+                    "change_pct": change_pct,
+                    "ts": int(time.time() * 1000),
+                    "source": "BSE Live",
+                }
+        except Exception as e:
+            logger.debug(f"yfinance SENSEX error: {e}")
+
+    return [by_clean[m[1]] for m in index_meta if m[1] in by_clean]
 
 
 def _fetch_nse_top_stocks_sync() -> Dict:
@@ -1427,7 +1467,7 @@ def get_angel_diagnostic() -> Dict[str, Any]:
 
 _nifty500_cache: List[Dict] = []
 _nifty500_cache_ts: float = 0
-_NIFTY500_CACHE_TTL: float = 60.0
+_NIFTY500_CACHE_TTL: float = 20.0
 
 def _fetch_nifty500_universe_sync() -> List[Dict]:
     """Fetch all constituents of NIFTY 500 from NSELive with full real-time quotes."""
@@ -1515,14 +1555,46 @@ class MarketDataService:
             rt_ticks.extend(nse_ticks or [])
         return rt_ticks
 
+    async def get_live_indices(self) -> List[Dict]:
+        """Returns second-by-second real-time index ticks with a brief 3s dedup cache."""
+        global _index_cache, _index_cache_ts
+        now = time.time()
+        if _index_cache and (now - _index_cache_ts < _INDEX_CACHE_TTL):
+            return _index_cache
+        indices = await self._run_sync(_fetch_nse_indices_sync)
+        if indices:
+            _index_cache = indices
+            _index_cache_ts = now
+            return indices
+        return _index_cache
+
     async def get_live_ticks(self) -> List[Dict]:
-        """Returns 100% REAL LIVE tick data (Groww -> Angel One, no fallback)."""
+        """Returns real-time streaming tick data (Groww -> Angel One -> Yahoo RT -> NSE)."""
         global _price_cache, _cache_ts
         now = time.time()
         if now - _cache_ts < _CACHE_TTL and _price_cache:
             return list(_price_cache.values())
 
-        ticks = await self._run_sync(_fetch_ticks_combined_sync, WATCHLIST)
+        def _fetch_stream():
+            results_map: Dict[str, Dict] = {}
+            for fn in (_fetch_groww_ticks_sync, _fetch_angel_ticks_sync, _fetch_yahoo_realtime_sync, _fetch_nse_ticks_sync):
+                rem = [s for s in WATCHLIST if s.replace("^", "").replace(".NS", "").replace(".BO", "").upper() not in results_map]
+                if not rem:
+                    break
+                try:
+                    for t in fn(rem) or []:
+                        if t.get("price", 0) > 0 and t.get("symbol"):
+                            results_map[t["symbol"]] = t
+                except Exception:
+                    continue
+            ordered = []
+            for s in WATCHLIST:
+                c = s.replace("^", "").replace(".NS", "").replace(".BO", "").upper()
+                if c in results_map:
+                    ordered.append(results_map[c])
+            return ordered
+
+        ticks = await self._run_sync(_fetch_stream)
         if ticks:
             for t in ticks:
                 _price_cache[t["symbol"]] = t
@@ -1531,22 +1603,11 @@ class MarketDataService:
         return list(_price_cache.values())
 
     async def get_market_snapshot(self) -> Dict:
-        """Returns 100% REAL LIVE indices (NIFTY 50, SENSEX, BANK NIFTY) and market movers from NSE MCP."""
-        # 1. Primary: Direct NSELive / NSE MCP for indices
-        main_indices = await self._run_sync(_fetch_nse_indices_sync)
-
-        # 2. Fill SENSEX or any missing index from Angel One or Groww
-        if len(main_indices) < 3:
-            found_symbols = {idx.get("symbol") for idx in main_indices}
-            needed = [s for s in ["^BSESN", "^NSEI", "^NSEBANK"] if s.replace("^", "") not in found_symbols]
-            if needed:
-                angel_indices = await self._run_sync(_fetch_angel_ticks_sync, needed)
-                for ai in angel_indices:
-                    if ai.get("price", 0) > 0 and ai.get("symbol") not in found_symbols:
-                        main_indices.append(ai)
-                        found_symbols.add(ai.get("symbol"))
-
-        movers = await self.get_live_ticks()
+        """Returns REAL-TIME indices (NIFTY 50, NIFTY BANK, SENSEX) and live movers."""
+        main_indices, movers = await asyncio.gather(
+            self.get_live_indices(),
+            self.get_live_ticks(),
+        )
         return {
             "indices": main_indices,
             "movers": movers,
