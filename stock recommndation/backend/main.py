@@ -31,6 +31,7 @@ from market_data import (
     init_tapetide_session,
     get_angel_diagnostic,
     _fetch_ticks_combined_sync,
+    _fetch_nse_ticks_sync,
     _call_tapetide_tool_sync,
 )
 from broker_integrations import (
@@ -120,13 +121,17 @@ async def get_live_ticks_http():
 
 
 @app.get("/api/market/quotes")
-async def get_custom_quotes(symbols: str = ""):
-    """Fetch live NSE MCP quotes & day changes for a comma-separated list of symbols."""
+async def get_custom_quotes(symbols: str = "", fresh: bool = False):
+    """Fetch live NSE/BSE real-time quotes & day changes for a comma-separated list of symbols."""
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     if not sym_list:
         return {"quotes": []}
+    if fresh and len(sym_list) <= 25:
+        ticks = await market_service.get_fresh_quotes(sym_list)
+        if ticks:
+            return {"quotes": ticks, "ts": int(time.time() * 1000)}
     ticks = await market_service._run_sync(_fetch_ticks_combined_sync, sym_list[:40])
-    return {"quotes": ticks}
+    return {"quotes": ticks, "ts": int(time.time() * 1000)}
 
 
 @app.get("/api/market/gainers")

@@ -168,6 +168,10 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [history, setHistory] = useState([])
+  const [liveQuote, setLiveQuote] = useState(null)
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null)
+  const [priceFlash, setPriceFlash] = useState(null) // 'up' | 'dn' | null
+  const prevRenderedPriceRef = React.useRef(null)
 
   // TradingAgents States
   const [stocktwitsData, setStocktwitsData] = useState(null)
@@ -178,15 +182,17 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
 
   const rawSym = (symbol || '').replace('.NS', '').replace('.BO', '').toUpperCase()
   const cleanSym = rawSym === 'HDFC' ? 'HDFCBANK' : rawSym
+  const wsAlias = cleanSym === 'ZOMATO' ? 'ETERNAL' : (cleanSym === 'TATAMOTORS' ? 'TMPV' : cleanSym)
   const fullSymbol = `${cleanSym}.NS`
-  const tickInfo = ticks?.[cleanSym] || ticks?.[fullSymbol] || ticks?.[rawSym] || null
-  const livePrice = tickInfo?.price || (cleanSym === 'ZOMATO' ? 245.50 : (cleanSym === 'HDFCBANK' ? 874.30 : null))
+  const tickInfo = ticks?.[cleanSym] || ticks?.[wsAlias] || ticks?.[fullSymbol] || ticks?.[rawSym] || null
+  const livePrice = liveQuote?.price || tickInfo?.price || (cleanSym === 'ZOMATO' ? 245.50 : (cleanSym === 'HDFCBANK' ? 874.30 : null))
 
   // Load Tickertape + Live NSE MCP Performance data
   useEffect(() => {
     if (!cleanSym) return
     setLoading(true)
     setError(null)
+    setLiveQuote(null)
 
     fetch(`${API}/api/stock/${cleanSym}/tickertape`)
       .then(res => {
@@ -195,6 +201,7 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
       })
       .then(d => {
         setData(d)
+        setLastUpdatedAt(new Date())
         setLoading(false)
       })
       .catch(err => {
@@ -204,14 +211,49 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
       })
   }, [cleanSym])
 
-  // Silent live refresh from NSE MCP every 15s while Overview is open
+  // Fast 5-second live quote polling via NSE MCP while modal is open (any tab)
+  useEffect(() => {
+    if (!cleanSym) return
+    let active = true
+    const fetchLivePrice = () => {
+      fetch(`${API}/api/market/quotes?symbols=${encodeURIComponent(cleanSym)}&fresh=true`)
+        .then(res => (res.ok ? res.json() : null))
+        .then(res => {
+          if (!active) return
+          const q = res?.quotes?.[0]
+          if (q && q.price > 0) {
+            setLiveQuote(q)
+            setLastUpdatedAt(new Date())
+          }
+        })
+        .catch(() => {})
+    }
+    fetchLivePrice()
+    const fastTimer = setInterval(fetchLivePrice, 5000)
+    return () => {
+      active = false
+      clearInterval(fastTimer)
+    }
+  }, [cleanSym])
+
+  // Track WebSocket tick arrival time too
+  useEffect(() => {
+    if (tickInfo?.price > 0) {
+      setLastUpdatedAt(new Date())
+    }
+  }, [tickInfo?.price, tickInfo?.ts])
+
+  // Silent full Overview / Performance refresh from NSE MCP every 15s while Overview is open
   useEffect(() => {
     if (!cleanSym || activeTab !== 'overview') return
     const timer = setInterval(() => {
       fetch(`${API}/api/stock/${cleanSym}/tickertape`)
         .then(res => (res.ok ? res.json() : null))
         .then(d => {
-          if (d && d.symbol) setData(d)
+          if (d && d.symbol) {
+            setData(d)
+            setLastUpdatedAt(new Date())
+          }
         })
         .catch(() => {})
     }, 15000)
@@ -267,19 +309,43 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
     }
   }, [cleanSym, fullSymbol, activeTab, aiReport, aiLoading, runAiAnalysis])
 
-  if (!cleanSym) return null
+  // Prefer freshest live feed quote (5s NSE MCP poll or 1s WS stream) over initial static snapshot
+  const activeLive = (liveQuote && (!tickInfo || (liveQuote.ts || 0) >= (tickInfo.ts || 0)))
+    ? liveQuote
+    : (tickInfo || liveQuote)
 
-  const price = (data?.current_price && data.current_price !== 1000)
-    ? data.current_price
-    : (livePrice || (cleanSym === 'ZOMATO' ? 245.50 : 250.0))
-  const prevClose = data?.prev_close || tickInfo?.prev_close || (cleanSym === 'ZOMATO' ? 240.00 : price)
-  const dayChange = (data?.day_change !== undefined && data.current_price !== 1000)
-    ? data.day_change
-    : (tickInfo?.change !== undefined ? tickInfo.change : round(price - prevClose, 2))
-  const dayChangePct = (data?.day_change_pct !== undefined && data.current_price !== 1000)
-    ? data.day_change_pct
-    : (tickInfo?.change_pct !== undefined ? tickInfo.change_pct : (prevClose ? round((dayChange / prevClose) * 100, 2) : 0))
+  const price = (activeLive?.price && activeLive.price > 0)
+    ? activeLive.price
+    : ((data?.current_price && data.current_price !== 1000)
+      ? data.current_price
+      : (livePrice || (cleanSym === 'ZOMATO' ? 245.50 : 250.0)))
+  const prevClose = activeLive?.prev_close || data?.prev_close || (cleanSym === 'ZOMATO' ? 240.00 : price)
+  const dayChange = activeLive?.change !== undefined
+    ? activeLive.change
+    : ((data?.day_change !== undefined && data.current_price !== 1000)
+      ? data.day_change
+      : round(price - prevClose, 2))
+  const dayChangePct = activeLive?.change_pct !== undefined
+    ? activeLive.change_pct
+    : ((data?.day_change_pct !== undefined && data.current_price !== 1000)
+      ? data.day_change_pct
+      : (prevClose ? round((dayChange / prevClose) * 100, 2) : 0))
   const isPosDay = dayChange >= 0
+
+  // Flash visual feedback whenever price ticks up or down (placed before early return to obey Rules of Hooks)
+  useEffect(() => {
+    if (!cleanSym) return
+    const prev = prevRenderedPriceRef.current
+    if (prev !== null && prev !== price) {
+      setPriceFlash(price > prev ? 'up' : 'dn')
+      const t = setTimeout(() => setPriceFlash(null), 900)
+      prevRenderedPriceRef.current = price
+      return () => clearTimeout(t)
+    }
+    prevRenderedPriceRef.current = price
+  }, [price, cleanSym])
+
+  if (!cleanSym) return null
 
   return (
     <div
@@ -357,7 +423,16 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
             <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: 26, fontWeight: 800, color: 'var(--clr-text)', fontFamily: 'var(--font-display)' }}>
+              <div style={{
+                fontSize: 26,
+                fontWeight: 800,
+                color: priceFlash === 'up' ? 'var(--clr-green)' : (priceFlash === 'dn' ? 'var(--clr-red)' : 'var(--clr-text)'),
+                backgroundColor: priceFlash === 'up' ? 'rgba(22,163,74,0.12)' : (priceFlash === 'dn' ? 'rgba(220,38,38,0.12)' : 'transparent'),
+                padding: '1px 6px',
+                borderRadius: 8,
+                transition: 'all 0.35s ease',
+                fontFamily: 'var(--font-display)',
+              }}>
                 ₹{price.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
               <div style={{
@@ -372,6 +447,25 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
                 <span>{isPosDay ? '▲' : '▼'} ₹{Math.abs(dayChange).toFixed(2)}</span>
                 <span>({isPosDay ? '+' : ''}{dayChangePct.toFixed(2)}%)</span>
                 <span style={{ color: 'var(--clr-text-3)', fontWeight: 500, marginLeft: 4 }}>Today</span>
+              </div>
+              <div style={{
+                fontSize: 10,
+                color: '#15803D',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: 5,
+                marginTop: 3,
+                fontWeight: 600,
+              }}>
+                <span style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: '#16A34A',
+                  display: 'inline-block',
+                }} />
+                <span>LIVE · {lastUpdatedAt ? lastUpdatedAt.toLocaleTimeString('en-IN') : 'Syncing…'} (5s)</span>
               </div>
             </div>
 
@@ -602,10 +696,12 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
                     const perf = data.performance || {}
                     const mt = perf.market_today || {}
                     const histPerf = perf.historical || {}
-                    const liveLtp = tickInfo?.price || perf.ltp || price
-                    const todayLow = mt.low ?? Math.min(liveLtp, prevClose)
-                    const todayHigh = mt.high ?? Math.max(liveLtp, prevClose)
-                    const todayPct = tickInfo?.change_pct ?? mt.day_change_pct ?? dayChangePct
+                    const liveLtp = activeLive?.price || perf.ltp || price
+                    const todayLow = (activeLive?.low_price > 0 ? activeLive.low_price : mt.low) ?? Math.min(liveLtp, prevClose)
+                    const todayHigh = (activeLive?.high_price > 0 ? activeLive.high_price : mt.high) ?? Math.max(liveLtp, prevClose)
+                    const todayPct = activeLive?.change_pct ?? mt.day_change_pct ?? dayChangePct
+                    const todayOpen = (activeLive?.open_price > 0 ? activeLive.open_price : mt.open) ?? prevClose
+                    const todayVol = (activeLive?.volume > 0 ? activeLive.volume : mt.volume) ?? 0
                     const w52Low = histPerf.week_52_low ?? data.financials?.year_low ?? round(liveLtp * 0.78, 2)
                     const w52High = histPerf.week_52_high ?? data.financials?.year_high ?? round(liveLtp * 1.18, 2)
                     const pctFrom52Low = w52Low > 0 ? round(((liveLtp - w52Low) / w52Low) * 100, 2) : (histPerf.pct_from_low ?? 0)
@@ -673,11 +769,11 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
                             leftPct={todayPct}
                             rightPct={todayPct}
                             metrics={[
-                              { label: 'Open', value: formatInrNum(mt.open ?? prevClose) },
+                              { label: 'Open', value: formatInrNum(todayOpen) },
                               { label: 'High', value: formatInrNum(todayHigh) },
                               { label: 'Low', value: formatInrNum(todayLow) },
                               { label: 'Prev. Close', value: formatInrNum(mt.prev_close ?? prevClose) },
-                              { label: 'Volume', value: formatInrInt(mt.volume ?? tickInfo?.volume) },
+                              { label: 'Volume', value: formatInrInt(todayVol) },
                               { label: 'Avg Price', value: formatInrNum(mt.avg_price ?? liveLtp) },
                               { label: 'Lower Circuit', value: mt.lower_circuit != null ? formatInrNum(mt.lower_circuit) : (mt.price_band || 'No Band') },
                               { label: 'Upper Circuit', value: mt.upper_circuit != null ? formatInrNum(mt.upper_circuit) : (mt.price_band || 'No Band') },

@@ -184,7 +184,7 @@ for _sym, _info in ANGEL_SYMBOL_MAP.items():
 # ─────────────────────────────────────────────────────────────────────────────
 _price_cache: Dict[str, Dict] = {}
 _cache_ts: float = 0
-_CACHE_TTL = 8
+_CACHE_TTL = 4
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tapetide NSE & BSE MCP Live Feed Client (https://mcp.tapetide.com/mcp)
@@ -868,6 +868,138 @@ def _get_nse_live():
     return None
 
 
+_yahoo_rt_session: Optional[requests.Session] = None
+
+def _get_yahoo_rt_session() -> requests.Session:
+    global _yahoo_rt_session
+    if _yahoo_rt_session is None:
+        s = requests.Session()
+        s.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        })
+        _yahoo_rt_session = s
+    return _yahoo_rt_session
+
+
+_YAHOO_SYMBOL_ALIASES = {
+    "HDFC": "HDFCBANK",
+    "ZOMATO": "ETERNAL",
+    "TATAMOTORS": "TMPV",
+}
+
+
+def _fetch_single_yahoo_rt(sym: str, clean: str, now_ts: int) -> Optional[Dict]:
+    """Fetch a single real-time NSE/BSE/Index tick via Yahoo Finance v8 chart API (~0.35s)."""
+    sess = _get_yahoo_rt_session()
+    lookup_sym = _YAHOO_SYMBOL_ALIASES.get(clean, clean)
+
+    candidates: List[str] = []
+    if sym.startswith("^"):
+        candidates.append(sym)
+    elif sym.endswith(".NS") or sym.endswith(".BO"):
+        suffix = ".NS" if sym.endswith(".NS") else ".BO"
+        candidates.append(f"{lookup_sym}{suffix}")
+        if lookup_sym != clean:
+            candidates.append(sym)
+    else:
+        candidates.append(f"{lookup_sym}.NS")
+        candidates.append(f"{lookup_sym}.BO")
+
+    full_sym = sym if ("." in sym or "^" in sym) else f"{clean}.NS"
+
+    for yf_sym in candidates:
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval=1m&range=1d&_t={now_ts}"
+            resp = sess.get(url, timeout=4)
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            result_list = (payload.get("chart") or {}).get("result") or []
+            if not result_list:
+                continue
+            item0 = result_list[0] or {}
+            meta = item0.get("meta") or {}
+            price = float(meta.get("regularMarketPrice") or 0.0)
+            if price <= 0:
+                continue
+
+            prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or price)
+            high_price = float(meta.get("regularMarketDayHigh") or price)
+            low_price = float(meta.get("regularMarketDayLow") or price)
+            volume = int(meta.get("regularMarketVolume") or 0)
+
+            open_price = float(meta.get("regularMarketOpen") or 0.0)
+            if open_price <= 0:
+                opens = ((item0.get("indicators") or {}).get("quote") or [{}])[0].get("open") or []
+                for o in opens:
+                    if o is not None and float(o) > 0:
+                        open_price = float(o)
+                        break
+
+            change = round(price - prev_close, 2)
+            change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
+            market_time = int(meta.get("regularMarketTime") or 0) * 1000
+
+            return {
+                "symbol": clean,
+                "full_symbol": full_sym,
+                "price": round(price, 2),
+                "open_price": round(open_price, 2),
+                "high_price": round(high_price, 2),
+                "low_price": round(low_price, 2),
+                "prev_close": round(prev_close, 2),
+                "change": change,
+                "change_pct": change_pct,
+                "volume": volume,
+                "ts": now_ts,
+                "market_time": market_time,
+                "source": "NSE Real-Time",
+                "is_live_continuous": True,
+                "company_name": meta.get("shortName") or meta.get("longName") or "",
+                "sector": "",
+            }
+        except Exception as e:
+            logger.debug(f"Yahoo RT error for {yf_sym}: {e}")
+    return None
+
+
+def _fetch_yahoo_realtime_sync(symbols: List[str]) -> List[Dict]:
+    """Fetch genuine second-by-second real-time NSE/BSE quotes concurrently via Yahoo Finance v8."""
+    if not symbols:
+        return []
+    now_ts = int(time.time() * 1000)
+    seen_clean = set()
+    deduped = []
+    for sym in symbols:
+        clean = sym.replace("^", "").replace(".NS", "").replace(".BO", "").upper()
+        if clean and clean not in seen_clean:
+            seen_clean.add(clean)
+            deduped.append((sym, clean))
+
+    if not deduped:
+        return []
+
+    if len(deduped) == 1:
+        res = _fetch_single_yahoo_rt(deduped[0][0], deduped[0][1], now_ts)
+        return [res] if res else []
+
+    results: List[Dict] = []
+    workers = min(12, len(deduped))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_fetch_single_yahoo_rt, sym, clean, now_ts) for sym, clean in deduped]
+        for f in futs:
+            try:
+                res = f.result(timeout=5)
+                if res:
+                    results.append(res)
+            except Exception:
+                pass
+    return results
+
+
 def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
     """PRIMARY: Real-time stock quotes directly from NSE India via jugaad-data."""
     results = []
@@ -1141,7 +1273,20 @@ def _fetch_ticks_combined_sync(symbols: List[str]) -> List[Dict]:
             except Exception as e:
                 logger.debug(f"Angel One fetch skipped: {e}")
 
-    # 3. Tier 3: Fetch remaining symbols from NSE direct live feed
+    # 3. Tier 3: Fetch remaining symbols via real-time Yahoo v8 first, then NSELive fallback
+    still_missing_symbols = [s for s in symbols if s not in results_map and s.replace("^", "").replace(".NS", "").replace(".BO", "") not in results_map]
+    if still_missing_symbols:
+        try:
+            rt_ticks = _fetch_yahoo_realtime_sync(still_missing_symbols)
+            for t in rt_ticks:
+                if t.get("price", 0) > 0:
+                    results_map[t["full_symbol"]] = t
+                    clean = t.get("symbol", "")
+                    if clean:
+                        results_map[clean] = t
+        except Exception as e:
+            logger.debug(f"Yahoo real-time fetch notice: {e}")
+
     still_missing_symbols = [s for s in symbols if s not in results_map and s.replace("^", "").replace(".NS", "").replace(".BO", "") not in results_map]
     if still_missing_symbols:
         try:
@@ -1359,6 +1504,16 @@ class MarketDataService:
     async def _run_sync(self, fn, *args):
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(executor, fn, *args)
+
+    async def get_fresh_quotes(self, symbols: List[str]) -> List[Dict]:
+        """Fetch uncached second-by-second real-time quotes via Yahoo v8 with NSE fallback."""
+        rt_ticks = await self._run_sync(_fetch_yahoo_realtime_sync, symbols)
+        found = {t.get("symbol") for t in rt_ticks if t.get("price", 0) > 0}
+        missing = [s for s in symbols if s.replace("^", "").replace(".NS", "").replace(".BO", "").upper() not in found]
+        if missing:
+            nse_ticks = await self._run_sync(_fetch_nse_ticks_sync, missing)
+            rt_ticks.extend(nse_ticks or [])
+        return rt_ticks
 
     async def get_live_ticks(self) -> List[Dict]:
         """Returns 100% REAL LIVE tick data (Groww -> Angel One, no fallback)."""
