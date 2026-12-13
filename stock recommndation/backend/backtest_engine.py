@@ -624,3 +624,109 @@ def run_historical_backtest(
         "equity_curve": equity_curve,
         "trades": list(reversed(all_trades)),  # newest first for table display
     }
+
+
+_MWS_TF_MAP = {
+    "1m": ("1m", "5d", 60),
+    "5m": ("5m", "30d", 300),
+    "15m": ("15m", "60d", 900),
+    "1h": ("60m", "6mo", 3600),
+    "1D": ("1d", "2y", 86400),
+    "1W": ("1wk", "5y", 604800),
+    "1M": ("1mo", "10y", 2592000),
+}
+
+
+def fetch_mws_chart_bars(symbol: str = "RELIANCE", tf: str = "5m") -> Dict[str, Any]:
+    """Fetch columnar OHLCV bars formatted directly for MWS Charts canvas engine."""
+    norm_tf = tf if tf in _MWS_TF_MAP else "5m"
+    interval, rng, tf_sec = _MWS_TF_MAP[norm_tf]
+    yf_sym = _resolve_yahoo_symbol(symbol)
+    sess = _get_session()
+
+    candidates = [yf_sym]
+    if yf_sym.endswith(".NS"):
+        candidates.append(yf_sym[:-3] + ".BO")
+
+    for cand in candidates:
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{cand}?interval={interval}&range={rng}&_t={int(time.time() * 1000)}"
+            resp = sess.get(url, timeout=10)
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            res = ((payload.get("chart") or {}).get("result") or [None])[0]
+            if not res:
+                continue
+
+            meta = res.get("meta") or {}
+            ts_list = res.get("timestamp") or []
+            q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+            opens = q.get("open") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            closes = q.get("close") or []
+            vols = q.get("volume") or []
+
+            t_arr: List[int] = []
+            o_arr: List[float] = []
+            h_arr: List[float] = []
+            l_arr: List[float] = []
+            c_arr: List[float] = []
+            v_arr: List[int] = []
+            last_t = -1
+
+            for i, ts in enumerate(ts_list):
+                if i >= len(closes):
+                    break
+                o = opens[i] if i < len(opens) else None
+                h = highs[i] if i < len(highs) else None
+                l = lows[i] if i < len(lows) else None
+                c = closes[i] if i < len(closes) else None
+                v = vols[i] if i < len(vols) and vols[i] is not None else 0
+                if o is None or h is None or l is None or c is None:
+                    continue
+                t_sec = int(ts)
+                if t_sec <= last_t:
+                    continue
+                last_t = t_sec
+                t_arr.append(t_sec)
+                o_arr.append(round(float(o), 2))
+                h_arr.append(round(float(h), 2))
+                l_arr.append(round(float(l), 2))
+                c_arr.append(round(float(c), 2))
+                v_arr.append(int(v))
+
+            if len(t_arr) < 2:
+                continue
+
+            ltp = float(meta.get("regularMarketPrice") or c_arr[-1])
+            prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or c_arr[0])
+            chg = round(ltp - prev_close, 2)
+            chg_pct = round((chg / prev_close * 100.0), 2) if prev_close > 0 else 0.0
+            exch = "BSE" if cand.endswith(".BO") or cand == "^BSESN" else "NSE"
+
+            return {
+                "symbol": symbol.strip().upper(),
+                "yf_symbol": cand,
+                "name": meta.get("shortName") or meta.get("longName") or symbol.strip().upper(),
+                "exchange": exch,
+                "tf": norm_tf,
+                "tfSec": tf_sec,
+                "ltp": round(ltp, 2),
+                "prev_close": round(prev_close, 2),
+                "change": chg,
+                "change_pct": chg_pct,
+                "bars": {
+                    "time": t_arr,
+                    "open": o_arr,
+                    "high": h_arr,
+                    "low": l_arr,
+                    "close": c_arr,
+                    "volume": v_arr,
+                },
+            }
+        except Exception as exc:
+            logger.debug(f"MWS chart bars error for {cand}: {exc}")
+
+    raise ValueError(f"Chart history unavailable for {symbol} ({tf})")

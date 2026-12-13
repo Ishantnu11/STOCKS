@@ -488,6 +488,15 @@ async def database_status():
     return db.get_db_stats()
 
 
+@app.get("/api/charts/bars")
+async def get_mws_chart_bars(symbol: str = "RELIANCE", tf: str = "5m"):
+    """OHLCV columnar bars for MWS Charts HTML5 canvas terminal."""
+    try:
+        return await market_service._run_sync(backtest_mod.fetch_mws_chart_bars, symbol, tf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 def normalize_sym(symbol: str) -> str:
     s = symbol.strip().upper()
     if s in ["HDFC", "HDFC.NS"]:

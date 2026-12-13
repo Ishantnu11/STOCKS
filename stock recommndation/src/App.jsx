@@ -9,10 +9,11 @@ import WatchlistPage from './pages/WatchlistPage'
 import OrderBlockPage from './pages/OrderBlockPage'
 import PaperTradingPage from './pages/PaperTradingPage'
 import BacktestingPage from './pages/BacktestingPage'
+import ChartsPage from './pages/ChartsPage'
 import LoginPage from './pages/LoginPage'
 import TickertapeStockModal from './components/TickertapeStockModal'
 import { API, getWsUrl } from './config'
-import { LayoutDashboard, Activity, Layers, Briefcase, History, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, LogOut } from 'lucide-react'
+import { LayoutDashboard, Activity, Layers, Briefcase, History, CandlestickChart, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, LogOut } from 'lucide-react'
 
 // ─── Global Context ──────────────────────────────────────────────────────────
 export const AppContext = createContext(null)
@@ -140,6 +141,7 @@ function useTickFeed() {
 const NAV_ITEMS = [
   { path: '/', icon: LayoutDashboard, label: 'Dashboard', short: 'Home' },
   { path: '/live', icon: Activity, label: 'Live market', short: 'Market' },
+  { path: '/charts', icon: CandlestickChart, label: 'Pro charts', short: 'Charts' },
   { path: '/orderblocks', icon: Layers, label: 'Order blocks', short: 'OB Flow' },
   { path: '/paper', icon: Briefcase, label: 'Paper trading', short: 'Paper' },
   { path: '/backtesting', icon: History, label: 'Backtesting', short: 'Backtest' },
@@ -481,6 +483,7 @@ function AuthenticatedApp({ user, token, onLogout }) {
               <Route path="/portfolio" element={<PortfolioPage />} />
               <Route path="/recommendations" element={<RecommendationsPage />} />
               <Route path="/live" element={<LiveFeedPage />} />
+              <Route path="/charts" element={<ChartsPage />} />
               <Route path="/orderblocks" element={<OrderBlockPage />} />
               <Route path="/paper" element={<PaperTradingPage />} />
               <Route path="/backtesting" element={<BacktestingPage />} />
