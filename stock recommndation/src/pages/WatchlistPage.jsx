@@ -20,10 +20,11 @@ const QUICK_SUGGESTIONS = [
 ]
 
 export default function WatchlistPage() {
-  const { ticks, openStockModal } = useApp()
+  const { ticks, openStockModal, savedWatchlist, saveWatchlist: saveWatchlistToDb } = useApp()
   const navigate = useNavigate()
 
   const [watchlist, setWatchlist] = useState(() => {
+    if (Array.isArray(savedWatchlist)) return savedWatchlist
     try {
       const saved = localStorage.getItem('custom_watchlist')
       return saved ? JSON.parse(saved) : DEFAULT_WATCHLIST
@@ -31,6 +32,12 @@ export default function WatchlistPage() {
       return DEFAULT_WATCHLIST
     }
   })
+
+  useEffect(() => {
+    if (Array.isArray(savedWatchlist)) {
+      setWatchlist(savedWatchlist)
+    }
+  }, [savedWatchlist])
 
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all') // 'all' | 'gainers' | 'losers'
@@ -43,10 +50,14 @@ export default function WatchlistPage() {
   const [stockDetails, setStockDetails] = useState({})
   const [customTicks, setCustomTicks] = useState({})
 
-  // Save to localStorage
+  // Save to SQLite database & localStorage
   const saveWatchlist = (items) => {
     setWatchlist(items)
-    localStorage.setItem('custom_watchlist', JSON.stringify(items))
+    if (saveWatchlistToDb) {
+      saveWatchlistToDb(items)
+    } else {
+      localStorage.setItem('custom_watchlist', JSON.stringify(items))
+    }
   }
 
   // Load Nifty 500 stocks for autocomplete

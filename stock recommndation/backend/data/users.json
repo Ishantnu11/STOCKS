@@ -1,0 +1,10 @@
+{
+  "trader@indiastocks.ai": {
+    "id": "U-0001",
+    "name": "Demo Trader",
+    "email": "trader@indiastocks.ai",
+    "password_hash": "demo_salt_2026$f2e65988b6760428087b3a111e4306d95a752e70bb67457fee7546ef030ed93a",
+    "role": "trader",
+    "created_at": 1797174259
+  }
+}

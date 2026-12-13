@@ -20,3 +20,5 @@ praw>=7.7.0
 fredapi>=0.5.1
 yfinance>=0.2.40
 jugaad-data>=0.24
+pymysql>=1.1.0
+cryptography>=42.0.0

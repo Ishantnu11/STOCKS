@@ -1,0 +1,20 @@
+{
+  "positions": [
+    {
+      "id": "P-0001",
+      "symbol": "RELIANCE",
+      "direction": "long",
+      "qty": 10.0,
+      "entry": 1284.7,
+      "stop": 1278.92,
+      "target": 1296.26,
+      "rr": 2.0,
+      "note": "",
+      "status": "open",
+      "opened_at": "2026-12-13T20:29:47+05:30",
+      "max_loss": 57.8
+    }
+  ],
+  "trades": [],
+  "seq": 1
+}

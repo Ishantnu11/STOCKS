@@ -7,3 +7,5 @@ python-multipart>=0.0.9
 pyotp>=2.9.0
 yfinance>=0.2.66
 jugaad-data>=0.24
+pymysql>=1.1.0
+cryptography>=42.0.0

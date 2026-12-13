@@ -13,7 +13,7 @@ Features:
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import asyncio
@@ -40,6 +40,11 @@ from broker_integrations import (
 )
 from trading_agents_service import TradingAgentsService
 from orderblock_engine import scan_orderblock_universe, analyze_single_symbol_orderblocks
+import paper_trading as paper_mod
+import backtest_engine as backtest_mod
+import auth_service as auth_mod
+import database as db
+from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -74,6 +79,7 @@ async def tick_broadcaster():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    db.init_db()
     is_serverless = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
     task = None if is_serverless else asyncio.create_task(tick_broadcaster())
     yield
@@ -190,6 +196,296 @@ async def get_orderblocks_stock(symbol: str):
     if not detail:
         raise HTTPException(status_code=404, detail=f"Intraday order-block data unavailable for {symbol}")
     return detail
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Paper Trading Desk (Bhanu-Indian-Day-Trader Ledger — Paper Execution Only)
+# ─────────────────────────────────────────────────────────────────────────────
+class PaperOpenRequest(BaseModel):
+    symbol: str
+    direction: str = "long"  # 'long' | 'short'
+    qty: float
+    entry: Optional[float] = None
+    stop: float
+    target: float
+    note: str = ""
+
+
+class PaperCloseRequest(BaseModel):
+    pos_id: str
+    exit_price: Optional[float] = None
+    reason: str = "Manual square-off"
+
+
+async def _fetch_live_price_map(symbols: List[str]) -> Dict[str, float]:
+    if not symbols:
+        return {}
+    index_map = {"NIFTY": "^NSEI", "NIFTY 50": "^NSEI", "BANKNIFTY": "^NSEBANK", "NIFTY BANK": "^NSEBANK", "SENSEX": "^BSESN"}
+    lookup = [index_map.get(s.upper(), s) for s in symbols]
+    quotes = await market_service.get_fresh_quotes(lookup)
+    px_map: Dict[str, float] = {}
+    for q in quotes or []:
+        sym = (q.get("symbol") or "").upper()
+        p = float(q.get("price") or 0)
+        if sym and p > 0:
+            px_map[sym] = p
+            if sym == "NSEI":
+                px_map["NIFTY"] = p
+                px_map["NIFTY 50"] = p
+            elif sym == "NSEBANK":
+                px_map["BANKNIFTY"] = p
+                px_map["NIFTY BANK"] = p
+            elif sym == "BSESN":
+                px_map["SENSEX"] = p
+    return px_map
+
+
+def _optional_user(authorization: Optional[str]) -> Optional[Dict[str, Any]]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return auth_mod.verify_token(authorization[7:].strip())
+    return None
+
+
+def _require_user(authorization: Optional[str]) -> Dict[str, Any]:
+    user = _optional_user(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user
+
+
+@app.get("/api/paper/state")
+async def get_paper_state(authorization: Optional[str] = Header(default=None)):
+    user = _optional_user(authorization)
+    state = paper_mod.load_state(user=user)
+    positions = state.get("positions", [])
+    syms = list({p["symbol"] for p in positions if p.get("symbol")})
+    px_map = await _fetch_live_price_map(syms)
+
+    live_mtm = 0.0
+    enriched_positions = []
+    for p in positions:
+        ltp = px_map.get(p["symbol"], float(p["entry"]))
+        qty = float(p["qty"])
+        entry = float(p["entry"])
+        unrealised = round(((ltp - entry) * qty) if p["direction"] == "long" else ((entry - ltp) * qty), 2)
+        max_loss = float(p.get("max_loss") or abs(entry - float(p["stop"])) * qty)
+        r_mult = round(unrealised / max_loss, 2) if max_loss > 0 else 0.0
+        live_mtm += unrealised
+        enriched_positions.append({
+            **p,
+            "ltp": round(ltp, 2),
+            "unrealised_pnl": unrealised,
+            "r_multiple": r_mult,
+        })
+
+    summary = paper_mod.day_summary(user=user)
+    summary["live_mtm"] = round(live_mtm, 2)
+    return {
+        "positions": enriched_positions,
+        "trades": list(reversed(state.get("trades", []))),
+        "summary": summary,
+    }
+
+
+@app.post("/api/paper/open")
+async def open_paper_position(req: PaperOpenRequest, authorization: Optional[str] = Header(default=None)):
+    user = _optional_user(authorization)
+    sym = req.symbol.strip().upper()
+    entry = float(req.entry or 0)
+    if entry <= 0:
+        px_map = await _fetch_live_price_map([sym])
+        entry = px_map.get(sym, 0.0)
+        if entry <= 0:
+            raise HTTPException(status_code=400, detail=f"Could not fetch live quote for {sym}; pass entry price manually.")
+    try:
+        pos = paper_mod.open_position(
+            symbol=sym,
+            direction=req.direction.lower(),
+            qty=req.qty,
+            entry=entry,
+            stop=req.stop,
+            target=req.target,
+            note=req.note,
+            user=user,
+        )
+        return {"ok": True, "position": pos}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/paper/close")
+async def close_paper_position(req: PaperCloseRequest, authorization: Optional[str] = Header(default=None)):
+    user = _optional_user(authorization)
+    state = paper_mod.load_state(user=user)
+    pos = next((p for p in state.get("positions", []) if p["id"] == req.pos_id), None)
+    if not pos:
+        raise HTTPException(status_code=404, detail=f"Position {req.pos_id} not found")
+    exit_px = float(req.exit_price or 0)
+    if exit_px <= 0:
+        px_map = await _fetch_live_price_map([pos["symbol"]])
+        exit_px = px_map.get(pos["symbol"], float(pos["entry"]))
+    try:
+        trade = paper_mod.close_position(req.pos_id, exit_px, req.reason, user=user)
+        return {"ok": True, "trade": trade}
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/paper/flat-all")
+async def flat_all_paper_positions(reason: str = "15:15 flat", authorization: Optional[str] = Header(default=None)):
+    user = _optional_user(authorization)
+    state = paper_mod.load_state(user=user)
+    syms = list({p["symbol"] for p in state.get("positions", []) if p.get("symbol")})
+    px_map = await _fetch_live_price_map(syms)
+    res = paper_mod.flat_all(px_map, reason=reason, user=user)
+    return {"ok": True, **res}
+
+
+@app.post("/api/paper/reset")
+async def reset_paper_ledger(authorization: Optional[str] = Header(default=None)):
+    user = _optional_user(authorization)
+    paper_mod.reset_ledger(user=user)
+    return {"ok": True}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Backtesting (Bhanu Time Machine Monte Carlo + Historical Session ORB Replay)
+# ─────────────────────────────────────────────────────────────────────────────
+class TimeMachineRequest(BaseModel):
+    symbol: str = "^NSEI"
+    direction: str = "long"
+    entry: float
+    stop: float
+    target: float
+    n: int = 10000
+    brokerage_per_order: float = 20.0
+    slippage_bps: float = 5.0
+
+
+@app.get("/api/backtesting/quick-levels")
+async def backtesting_quick_levels(symbol: str = "^NSEI"):
+    try:
+        return await market_service._run_sync(backtest_mod.get_quick_levels, symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/backtesting/time-machine")
+async def backtesting_time_machine(req: TimeMachineRequest):
+    try:
+        return await market_service._run_sync(
+            backtest_mod.run_time_machine,
+            req.symbol,
+            req.entry,
+            req.stop,
+            req.target,
+            req.direction.lower(),
+            req.n,
+            3,
+            req.brokerage_per_order,
+            req.slippage_bps,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/backtesting/orb")
+async def backtesting_orb(
+    symbol: str = "^NSEI",
+    strategy: str = "orb15",
+    direction: str = "both",
+    brokerage_per_order: float = 20.0,
+    slippage_bps: float = 5.0,
+    qty: int = 1,
+):
+    try:
+        return await market_service._run_sync(
+            backtest_mod.run_historical_backtest,
+            symbol,
+            strategy,
+            direction,
+            brokerage_per_order,
+            slippage_bps,
+            qty,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Authentication & Persistent SQLite User Data (/api/auth/*, /api/user/data)
+# ─────────────────────────────────────────────────────────────────────────────
+class AuthRegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UserDataUpdateRequest(BaseModel):
+    risk_score: Optional[int] = None
+    quiz_answers: Optional[Dict[str, Any]] = None
+    portfolio: Optional[List[Dict[str, Any]]] = None
+    watchlist: Optional[List[Dict[str, Any]]] = None
+
+
+@app.post("/api/auth/register")
+async def auth_register(req: AuthRegisterRequest):
+    try:
+        return auth_mod.register_user(req.name, req.email, req.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: AuthLoginRequest):
+    try:
+        return auth_mod.authenticate_user(req.email, req.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+
+@app.post("/api/auth/demo")
+async def auth_demo():
+    return auth_mod.demo_login()
+
+
+@app.get("/api/auth/me")
+async def auth_me(authorization: Optional[str] = Header(default=None)):
+    user = _require_user(authorization)
+    return {"user": user}
+
+
+@app.get("/api/user/data")
+async def get_user_profile_data(authorization: Optional[str] = Header(default=None)):
+    user = _require_user(authorization)
+    return auth_mod.get_user_data(user)
+
+
+@app.put("/api/user/data")
+async def update_user_profile_data(req: UserDataUpdateRequest, authorization: Optional[str] = Header(default=None)):
+    user = _require_user(authorization)
+    fields = req.model_fields_set if hasattr(req, "model_fields_set") else req.__fields_set__
+    return auth_mod.save_user_data(
+        user,
+        risk_score=req.risk_score,
+        quiz_answers=req.quiz_answers,
+        portfolio=req.portfolio,
+        watchlist=req.watchlist,
+        update_risk="risk_score" in fields,
+        update_quiz="quiz_answers" in fields,
+        update_portfolio="portfolio" in fields,
+        update_watchlist="watchlist" in fields,
+    )
+
+
+@app.get("/api/database/status")
+async def database_status():
+    return db.get_db_stats()
 
 
 def normalize_sym(symbol: str) -> str:

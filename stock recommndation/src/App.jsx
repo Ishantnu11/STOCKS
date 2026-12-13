@@ -7,10 +7,12 @@ import LiveFeedPage from './pages/LiveFeedPage'
 import HomePage from './pages/HomePage'
 import WatchlistPage from './pages/WatchlistPage'
 import OrderBlockPage from './pages/OrderBlockPage'
+import PaperTradingPage from './pages/PaperTradingPage'
+import BacktestingPage from './pages/BacktestingPage'
+import LoginPage from './pages/LoginPage'
 import TickertapeStockModal from './components/TickertapeStockModal'
-import AIConfigModal from './components/AIConfigModal'
 import { API, getWsUrl } from './config'
-import { LayoutDashboard, Activity, Layers, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, Bot } from 'lucide-react'
+import { LayoutDashboard, Activity, Layers, Briefcase, History, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, LogOut } from 'lucide-react'
 
 // ─── Global Context ──────────────────────────────────────────────────────────
 export const AppContext = createContext(null)
@@ -139,6 +141,8 @@ const NAV_ITEMS = [
   { path: '/', icon: LayoutDashboard, label: 'Dashboard', short: 'Home' },
   { path: '/live', icon: Activity, label: 'Live market', short: 'Market' },
   { path: '/orderblocks', icon: Layers, label: 'Order blocks', short: 'OB Flow' },
+  { path: '/paper', icon: Briefcase, label: 'Paper trading', short: 'Paper' },
+  { path: '/backtesting', icon: History, label: 'Backtesting', short: 'Backtest' },
   { path: '/recommendations', icon: Sparkles, label: 'AI picks', short: 'Picks' },
   { path: '/portfolio', icon: BriefcaseBusiness, label: 'My portfolio', short: 'Portfolio' },
   { path: '/watchlist', icon: Eye, label: 'Watchlist', short: 'Watchlist' },
@@ -151,7 +155,7 @@ const STATUS_TEXT = {
   disconnected: 'Live feed offline — retrying',
 }
 
-function Sidebar({ ticks, wsStatus, open, onClose }) {
+function Sidebar({ ticks, wsStatus, open, onClose, user, onLogout }) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const { openStockModal } = useApp() || {}
@@ -210,6 +214,50 @@ function Sidebar({ ticks, wsStatus, open, onClose }) {
         </nav>
 
         <div className="sidebar-footer">
+          {user && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '8px 10px',
+              marginBottom: 8,
+              borderRadius: 10,
+              background: 'rgba(255,255,255,0.06)',
+              border: '1px solid rgba(255,255,255,0.08)',
+            }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: '#F8FAFC', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user.name}
+                </div>
+                <div style={{ fontSize: 10.5, color: '#94A3B8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user.email}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                title="Sign out"
+                aria-label="Sign out"
+                style={{
+                  background: 'rgba(255,255,255,0.08)',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 8,
+                  color: '#E2E8F0',
+                  cursor: 'pointer',
+                  padding: '6px 8px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                <LogOut size={13} />
+                Exit
+              </button>
+            </div>
+          )}
           <div className={`live-badge ${wsStatus}`}>
             <div className="live-dot" />
             {STATUS_TEXT[wsStatus] || STATUS_TEXT.disconnected}
@@ -241,7 +289,7 @@ function BottomNav() {
 const TICKER_INDEX_NAMES = { NSEI: 'NIFTY 50', BSESN: 'SENSEX', NSEBANK: 'BANK NIFTY' }
 
 // ─── Top bar with ticker tape ─────────────────────────────────────────────────
-function TickerTape({ ticks, indices, wsStatus, onSelectStock, onSelectIndex, onOpenAiConfig, onOpenMenu }) {
+function TickerTape({ ticks, indices, wsStatus, onSelectStock, onSelectIndex, onOpenMenu }) {
   const idxItems = (indices || []).map(idx => ({ ...idx, _isIndex: true, symbol: idx.symbol?.replace('^', '') }))
   const items = [...idxItems, ...Object.values(ticks)]
   const doubled = items.length ? [...items, ...items] : []
@@ -283,21 +331,15 @@ function TickerTape({ ticks, indices, wsStatus, onSelectStock, onSelectIndex, on
         <div className="live-dot" />
         <span className="label">{statusLabel[wsStatus] || 'Offline'}</span>
       </div>
-      <button onClick={onOpenAiConfig} className="ai-settings-btn" title="Choose the AI model used for analysis">
-        <Bot size={16} />
-        <span className="label">AI settings</span>
-        <span className="pulse-dot" />
-      </button>
     </header>
   )
 }
 
-// ─── App ──────────────────────────────────────────────────────────────────────
-export default function App() {
+// ─── Authenticated Application Shell ──────────────────────────────────────────
+function AuthenticatedApp({ user, token, onLogout }) {
   const { ticks, indices, lastTickAt, wsStatus } = useTickFeed()
   const navigate = useNavigate()
   const [selectedStock, setSelectedStock] = useState(null)
-  const [showAiConfig, setShowAiConfig] = useState(false)
   const [riskScore, setRiskScore] = useState(() => {
     const s = localStorage.getItem('risk_score')
     return s ? parseInt(s) : null
@@ -306,19 +348,94 @@ export default function App() {
     const p = localStorage.getItem('portfolio')
     return p ? JSON.parse(p) : []
   })
-  const [quizAnswers, setQuizAnswers] = useState({})
+  const [savedWatchlist, setSavedWatchlist] = useState(() => {
+    try {
+      const w = localStorage.getItem('custom_watchlist')
+      return w ? JSON.parse(w) : null
+    } catch (_) {
+      return null
+    }
+  })
+  const [quizAnswers, setQuizAnswersState] = useState({})
   const [menuOpen, setMenuOpen] = useState(false)
   const { pathname } = useLocation()
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
 
+  const syncUserProfile = (patch) => {
+    if (!token) return
+    fetch(`${API}/api/user/data`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    }).catch(() => {})
+  }
+
+  // Hydrate user profile (portfolio, risk score, quiz answers, watchlist) from SQLite SQL database
+  useEffect(() => {
+    if (!token) return
+    fetch(`${API}/api/user/data`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (!d) return
+        if (d.risk_score !== null && d.risk_score !== undefined) {
+          setRiskScore(d.risk_score)
+          localStorage.setItem('risk_score', String(d.risk_score))
+        } else {
+          const localRisk = localStorage.getItem('risk_score')
+          if (localRisk) syncUserProfile({ risk_score: parseInt(localRisk) })
+        }
+
+        if (Array.isArray(d.portfolio) && d.portfolio.length > 0) {
+          setPortfolio(d.portfolio)
+          localStorage.setItem('portfolio', JSON.stringify(d.portfolio))
+        } else {
+          try {
+            const localPort = JSON.parse(localStorage.getItem('portfolio') || '[]')
+            if (Array.isArray(localPort) && localPort.length > 0) {
+              syncUserProfile({ portfolio: localPort })
+            }
+          } catch (_) {}
+        }
+
+        if (d.quiz_answers && Object.keys(d.quiz_answers).length > 0) {
+          setQuizAnswersState(d.quiz_answers)
+        }
+
+        if (Array.isArray(d.watchlist)) {
+          setSavedWatchlist(d.watchlist)
+          localStorage.setItem('custom_watchlist', JSON.stringify(d.watchlist))
+        }
+      })
+      .catch(() => {})
+  }, [token, user?.id])
+
   const saveRiskScore = (s) => {
     setRiskScore(s)
     localStorage.setItem('risk_score', s)
+    syncUserProfile({ risk_score: s })
   }
 
   const savePortfolio = (p) => {
     setPortfolio(p)
     localStorage.setItem('portfolio', JSON.stringify(p))
+    syncUserProfile({ portfolio: p })
+  }
+
+  const setQuizAnswers = (ans) => {
+    const next = typeof ans === 'function' ? ans(quizAnswers) : ans
+    setQuizAnswersState(next)
+    syncUserProfile({ quiz_answers: next })
+  }
+
+  const saveWatchlist = (items) => {
+    setSavedWatchlist(items)
+    localStorage.setItem('custom_watchlist', JSON.stringify(items))
+    syncUserProfile({ watchlist: items })
   }
 
   const openStockModal = (sym) => {
@@ -332,16 +449,21 @@ export default function App() {
       ticks,
       indices,
       lastTickAt,
+      user,
+      token,
+      onLogout,
       riskScore,
       saveRiskScore,
       portfolio,
       savePortfolio,
+      savedWatchlist,
+      saveWatchlist,
       quizAnswers,
       setQuizAnswers,
       openStockModal,
     }}>
       <div className="app-layout">
-        <Sidebar ticks={ticks} wsStatus={wsStatus} open={menuOpen} onClose={() => setMenuOpen(false)} />
+        <Sidebar ticks={ticks} wsStatus={wsStatus} open={menuOpen} onClose={() => setMenuOpen(false)} user={user} onLogout={onLogout} />
         <div className="main-content">
           <TickerTape
             ticks={ticks}
@@ -349,7 +471,6 @@ export default function App() {
             wsStatus={wsStatus}
             onSelectStock={openStockModal}
             onSelectIndex={() => navigate('/live')}
-            onOpenAiConfig={() => setShowAiConfig(true)}
             onOpenMenu={() => setMenuOpen(true)}
           />
           <main className="page-container">
@@ -361,6 +482,9 @@ export default function App() {
               <Route path="/recommendations" element={<RecommendationsPage />} />
               <Route path="/live" element={<LiveFeedPage />} />
               <Route path="/orderblocks" element={<OrderBlockPage />} />
+              <Route path="/paper" element={<PaperTradingPage />} />
+              <Route path="/backtesting" element={<BacktestingPage />} />
+              <Route path="*" element={<HomePage />} />
             </Routes>
           </main>
           <BottomNav />
@@ -374,12 +498,53 @@ export default function App() {
           onClose={() => setSelectedStock(null)}
         />
       )}
-
-      <AIConfigModal
-        isOpen={showAiConfig}
-        onClose={() => setShowAiConfig(false)}
-      />
     </AppContext.Provider>
   )
+}
+
+// ─── App Entry (Login Gate -> Dashboard) ─────────────────────────────────────
+export default function App() {
+  const navigate = useNavigate()
+  const [auth, setAuth] = useState(() => {
+    try {
+      const raw = localStorage.getItem('indiastocks_auth')
+      return raw ? JSON.parse(raw) : null
+    } catch (_) {
+      return null
+    }
+  })
+
+  useEffect(() => {
+    if (!auth?.token) return
+    fetch(`${API}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${auth.token}` },
+    })
+      .then(res => {
+        if (res.status === 401) {
+          localStorage.removeItem('indiastocks_auth')
+          setAuth(null)
+        }
+      })
+      .catch(() => {})
+  }, [])
+
+  const handleLogin = (user, token) => {
+    const next = { user, token }
+    localStorage.setItem('indiastocks_auth', JSON.stringify(next))
+    setAuth(next)
+    navigate('/')
+  }
+
+  const handleLogout = () => {
+    localStorage.removeItem('indiastocks_auth')
+    setAuth(null)
+    navigate('/')
+  }
+
+  if (!auth?.user || !auth?.token) {
+    return <LoginPage onLogin={handleLogin} />
+  }
+
+  return <AuthenticatedApp user={auth.user} token={auth.token} onLogout={handleLogout} />
 }
 
