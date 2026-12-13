@@ -9,6 +9,35 @@ const HIGHLIGHTS = [
   { icon: History, title: 'Time Machine Backtesting', desc: '10,000 Monte Carlo replays & 60-day ORB replay' },
 ]
 
+function hasNumberSeries(p = '') {
+  for (let i = 0; i <= p.length - 3; i++) {
+    const a = p[i], b = p[i + 1], c = p[i + 2]
+    if (/[0-9]/.test(a) && /[0-9]/.test(b) && /[0-9]/.test(c)) {
+      const da = Number(a), db = Number(b), dc = Number(c)
+      if ((db - da === 1 && dc - db === 1) || (db - da === -1 && dc - db === -1) || (da === db && db === dc)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function checkPasswordRules(password = '', email = '') {
+  const lowPass = password.toLowerCase()
+  const cleanEmail = (email || '').trim().toLowerCase()
+  const localPart = cleanEmail.split('@')[0] || ''
+  const containsEmail = Boolean(
+    cleanEmail && (lowPass.includes(cleanEmail) || (localPart.length >= 3 && lowPass.includes(localPart)))
+  )
+  return [
+    { key: 'len', label: 'Length > 6 characters (min 7)', ok: password.length > 6 },
+    { key: 'upper', label: 'At least 1 uppercase letter (A-Z)', ok: /[A-Z]/.test(password) },
+    { key: 'special', label: 'At least 1 unique/special char (!@#...)', ok: /[^A-Za-z0-9]/.test(password) },
+    { key: 'noemail', label: 'Does not contain your email ID', ok: password.length > 0 && !containsEmail },
+    { key: 'noseries', label: 'No number series (e.g. 123, 987, 111)', ok: password.length > 0 && !hasNumberSeries(password) },
+  ]
+}
+
 export default function LoginPage({ onLogin }) {
   const [mode, setMode] = useState('login') // 'login' | 'register'
   const [name, setName] = useState('')
@@ -19,10 +48,19 @@ export default function LoginPage({ onLogin }) {
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
 
+  const passwordRules = checkPasswordRules(password, email)
+
   const submitAuth = async (e) => {
     e.preventDefault()
     setError('')
     setSuccessMsg('')
+    if (mode === 'register') {
+      const failed = passwordRules.find(r => !r.ok)
+      if (failed) {
+        setError(`Password rule failed: ${failed.label}`)
+        return
+      }
+    }
     setLoading(true)
     try {
       const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login'
@@ -284,6 +322,24 @@ export default function LoginPage({ onLogin }) {
                   {showPass ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
               </div>
+              {mode === 'register' && (
+                <div style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--clr-surface-2)',
+                  border: '1px solid var(--clr-border)',
+                  display: 'grid',
+                  gap: 3,
+                  fontSize: 11.5,
+                }}>
+                  {passwordRules.map(r => (
+                    <div key={r.key} style={{ color: !password ? 'var(--clr-text-3)' : (r.ok ? 'var(--clr-green)' : 'var(--clr-red)'), fontWeight: r.ok ? 600 : 500 }}>
+                      {!password ? '•' : (r.ok ? '✓' : '✗')} {r.label}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {successMsg && (

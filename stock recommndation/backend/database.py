@@ -47,6 +47,14 @@ _MYSQL_INITIALIZED_SIG: str = ""
 _SQLITE_INITIALIZED_PATH: str = ""
 
 
+def _build_ssl_dict() -> Dict[str, Any]:
+    try:
+        import certifi
+        return {"ca": certifi.where()}
+    except Exception:
+        return {"ssl_disabled": False}
+
+
 def _parse_mysql_config() -> Optional[Dict[str, Any]]:
     """Build PyMySQL connection kwargs if MySQL credentials or URL are configured."""
     if not PYMYSQL_AVAILABLE:
@@ -62,8 +70,14 @@ def _parse_mysql_config() -> Optional[Dict[str, Any]]:
             "password": unquote(parsed.password or ""),
             "database": (parsed.path or "/indiastocks_ai").lstrip("/") or "indiastocks_ai",
         }
-        if "ssl-mode=REQUIRED" in url.upper() or os.getenv("MYSQL_SSL", "").lower() in ("1", "true", "yes"):
-            cfg["ssl"] = {"ssl_disabled": False}
+        low_url = url.lower()
+        if (
+            "ssl-mode=required" in low_url
+            or "ssl=true" in low_url
+            or any(h in low_url for h in ("aivencloud.com", "tidbcloud.com", "psdb.cloud", "ondigitalocean.com", "aws.com"))
+            or os.getenv("MYSQL_SSL", "").lower() in ("1", "true", "yes")
+        ):
+            cfg["ssl"] = _build_ssl_dict()
         return cfg
 
     pwd = os.getenv("MYSQL_PASSWORD")
@@ -79,7 +93,7 @@ def _parse_mysql_config() -> Optional[Dict[str, Any]]:
         "database": os.getenv("MYSQL_DATABASE", "indiastocks_ai").strip() or "indiastocks_ai",
     }
     if os.getenv("MYSQL_SSL", "").lower() in ("1", "true", "yes"):
-        cfg["ssl"] = {"ssl_disabled": False}
+        cfg["ssl"] = _build_ssl_dict()
     return cfg
 
 
@@ -176,14 +190,17 @@ def _init_mysql(cfg: Dict[str, Any]) -> bool:
         connect_base["ssl"] = cfg["ssl"]
 
     try:
-        # 1. Create database if missing
-        conn0 = pymysql.connect(**connect_base)
+        # 1. Best-effort CREATE DATABASE (some managed cloud hosts restrict global CREATE DATABASE when DB already exists)
         try:
-            with conn0.cursor() as cur:
-                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-            conn0.commit()
-        finally:
-            conn0.close()
+            conn0 = pymysql.connect(**connect_base)
+            try:
+                with conn0.cursor() as cur:
+                    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                conn0.commit()
+            finally:
+                conn0.close()
+        except Exception as create_exc:
+            logger.debug(f"CREATE DATABASE skipped/handled ({create_exc}); connecting directly to `{db_name}`.")
 
         # 2. Connect to target database & create InnoDB tables
         conn = pymysql.connect(database=db_name, **connect_base)

@@ -95,6 +95,34 @@ def ensure_user_exists(user: Dict[str, Any]) -> None:
         )
 
 
+def _has_number_series(password: str) -> bool:
+    """Detect sequential (e.g. 123, 789, 321) or repeated (e.g. 111, 000) 3+ digit runs."""
+    for i in range(len(password) - 2):
+        a, b, c = password[i], password[i + 1], password[i + 2]
+        if a.isdigit() and b.isdigit() and c.isdigit():
+            da, db_, dc = int(a), int(b), int(c)
+            if (db_ - da == 1 and dc - db_ == 1) or (db_ - da == -1 and dc - db_ == -1) or (da == db_ == dc):
+                return True
+    return False
+
+
+def validate_password_policy(password: str, email: str = "") -> None:
+    if not password or len(password) <= 6:
+        raise ValueError("Password length must be more than 6 characters (7+ chars).")
+    if not any(ch.isupper() for ch in password):
+        raise ValueError("Password must contain at least 1 uppercase letter (A-Z).")
+    if not any(not ch.isalnum() for ch in password):
+        raise ValueError("Password must contain at least 1 special/unique character (e.g. ! @ # $ % & *).")
+    low_pass = password.lower()
+    clean_email = (email or "").strip().lower()
+    if clean_email:
+        local_part = clean_email.split("@")[0]
+        if clean_email in low_pass or (len(local_part) >= 3 and local_part in low_pass):
+            raise ValueError("Password must not contain your email ID.")
+    if _has_number_series(password):
+        raise ValueError("Password must not contain number series (like 123, 987, or 111).")
+
+
 def register_user(name: str, email: str, password: str) -> Dict[str, Any]:
     clean_name = (name or "").strip()
     clean_email = (email or "").strip().lower()
@@ -102,8 +130,7 @@ def register_user(name: str, email: str, password: str) -> Dict[str, Any]:
         raise ValueError("Please enter your full name (at least 2 characters).")
     if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
         raise ValueError("Please enter a valid email address.")
-    if not password or len(password) < 4:
-        raise ValueError("Password must be at least 4 characters.")
+    validate_password_policy(password, clean_email)
 
     now = int(time.time())
     pwd_hash = _hash_password(password)
