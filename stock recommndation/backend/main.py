@@ -39,6 +39,7 @@ from broker_integrations import (
     CSVPortfolioParser, GrowwParser,
 )
 from trading_agents_service import TradingAgentsService
+from orderblock_engine import scan_orderblock_universe, analyze_single_symbol_orderblocks
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -174,6 +175,21 @@ async def get_commodities():
 @app.get("/api/market/ipos")
 async def get_ipos():
     return await market_service.get_ipos()
+
+
+@app.get("/api/orderblocks/snapshot")
+async def get_orderblocks_snapshot(sector: str = "ALL", side: str = "ALL", sort: str = "SETUP_SCORE", force: bool = False):
+    """Real-time tredye-noti Order-Block & 5-Signal Order-Flow scanner across NSE F&O stocks."""
+    return await market_service._run_sync(scan_orderblock_universe, sector, side, sort, force)
+
+
+@app.get("/api/orderblocks/stock/{symbol}")
+async def get_orderblocks_stock(symbol: str):
+    """Detailed intraday Order Blocks, Volume-at-Price Ladder & Confluence for one NSE symbol."""
+    detail = await market_service._run_sync(analyze_single_symbol_orderblocks, normalize_sym(symbol))
+    if not detail:
+        raise HTTPException(status_code=404, detail=f"Intraday order-block data unavailable for {symbol}")
+    return detail
 
 
 def normalize_sym(symbol: str) -> str:

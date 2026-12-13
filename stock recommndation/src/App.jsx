@@ -6,10 +6,11 @@ import RecommendationsPage from './pages/RecommendationsPage'
 import LiveFeedPage from './pages/LiveFeedPage'
 import HomePage from './pages/HomePage'
 import WatchlistPage from './pages/WatchlistPage'
+import OrderBlockPage from './pages/OrderBlockPage'
 import TickertapeStockModal from './components/TickertapeStockModal'
 import AIConfigModal from './components/AIConfigModal'
 import { API, getWsUrl } from './config'
-import { LayoutDashboard, Activity, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, Bot } from 'lucide-react'
+import { LayoutDashboard, Activity, Layers, Sparkles, BriefcaseBusiness, Eye, Brain, Menu, Bot } from 'lucide-react'
 
 // ─── Global Context ──────────────────────────────────────────────────────────
 export const AppContext = createContext(null)
@@ -137,6 +138,7 @@ function useTickFeed() {
 const NAV_ITEMS = [
   { path: '/', icon: LayoutDashboard, label: 'Dashboard', short: 'Home' },
   { path: '/live', icon: Activity, label: 'Live market', short: 'Market' },
+  { path: '/orderblocks', icon: Layers, label: 'Order blocks', short: 'OB Flow' },
   { path: '/recommendations', icon: Sparkles, label: 'AI picks', short: 'Picks' },
   { path: '/portfolio', icon: BriefcaseBusiness, label: 'My portfolio', short: 'Portfolio' },
   { path: '/watchlist', icon: Eye, label: 'Watchlist', short: 'Watchlist' },
@@ -358,6 +360,7 @@ export default function App() {
               <Route path="/portfolio" element={<PortfolioPage />} />
               <Route path="/recommendations" element={<RecommendationsPage />} />
               <Route path="/live" element={<LiveFeedPage />} />
+              <Route path="/orderblocks" element={<OrderBlockPage />} />
             </Routes>
           </main>
           <BottomNav />
