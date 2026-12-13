@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { API } from '../config'
 import { useApp } from '../App'
-import { Chart, THEMES, CHART_TYPES } from '../mws-charts/core/chart.js'
+import { Chart, CHART_TYPES } from '../mws-charts/core/chart.js'
 import { INDICATORS, INDICATOR_GROUPS, computeIndicator } from '../mws-charts/indicators/registry.js'
 import { DrawingManager, DrawingStore } from '../mws-charts/drawings/manager.js'
 import { TOOL_GROUPS } from '../mws-charts/drawings/tools.js'
@@ -71,6 +71,44 @@ function saveDrawings(sym, items) {
 }
 
 export default function ChartsPage() {
+  return (
+    <ChartErrorBoundary>
+      <ChartsTerminal />
+    </ChartErrorBoundary>
+  )
+}
+
+class ChartErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="card" style={{ padding: 24, borderColor: 'var(--clr-down)' }}>
+          <h2 style={{ margin: '0 0 8px', color: 'var(--clr-down)' }}>Chart Failed to Initialize</h2>
+          <p className="text-muted" style={{ fontSize: 13, marginBottom: 12 }}>
+            {String(this.state.error?.message || this.state.error)}
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => this.setState({ error: null })}
+          >
+            Retry Chart
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+function ChartsTerminal() {
   const { ticks, indices } = useApp()
   const [searchParams, setSearchParams] = useSearchParams()
   const initialSym = (searchParams.get('symbol') || 'RELIANCE').trim().toUpperCase()
@@ -189,9 +227,11 @@ export default function ChartsPage() {
     dmRef.current = dm
     storeRef.current = store
 
-    // Default helpful indicators (EMA 20 + Volume SMA / RSI on demand)
-    chart.addIndicator(INDICATORS.ema, { length: 20 })
-    chart.addIndicator(INDICATORS.ema, { length: 50 }, { line: { color: '#f59e0b' } })
+    // Default helpful indicators (EMA 20 + EMA 50)
+    if (INDICATORS?.ema) {
+      chart.addIndicator(INDICATORS.ema, { length: 20 })
+      chart.addIndicator(INDICATORS.ema, { length: 50 }, { ma: { color: '#f59e0b' } })
+    }
     syncIndicators()
 
     return () => {
@@ -208,13 +248,11 @@ export default function ChartsPage() {
     const ch = chartRef.current
     if (!ch) return
     ch.settings.theme = themeMode
-    ch.theme = THEMES[themeMode] || THEMES.dark
-    ch.settings.type = chartType
-    ch.settings.log = logScale
+    ch.settings.logScale = logScale
     ch.settings.grid = showGrid
     ch.settings.gridV = showGrid
-    if (lastBarsRef.current) {
-      ch.setData(lastBarsRef.current, { reset: false, fit: false })
+    if (ch.settings.type !== chartType) {
+      ch.setType(chartType)
     } else {
       ch.invalidate()
     }
@@ -412,9 +450,8 @@ export default function ChartsPage() {
       {/* Header summary */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
         <div>
-          <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0 }}>
             Pro Charts
-            <span className="pill pill-accent" style={{ fontSize: 11 }}>MWS Canvas Engine · 41 Indicators · 60+ Tools</span>
           </h1>
           <p className="text-muted" style={{ fontSize: 13, marginTop: 4 }}>
             Interactive TradingView-style multi-pane NSE &amp; BSE charting with drawings, Fibonacci, Gann, comparisons, and bar replay.
@@ -890,7 +927,7 @@ export default function ChartsPage() {
                       >
                         <span>{ind.name}</span>
                         <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-                          {ind.pane === 'new' ? 'Oscillator Pane' : 'Price Overlay'}
+                          {ind.overlay ? 'Price Overlay' : 'Sub-pane'}
                         </span>
                       </button>
                     ))}
@@ -921,7 +958,7 @@ export default function ChartsPage() {
                     }}
                   >
                     <span>{ind.name}</span>
-                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>{ind.pane === 'new' ? 'Sub-pane' : 'Overlay'}</span>
+                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>{ind.overlay ? 'Overlay' : 'Sub-pane'}</span>
                   </button>
                 ))
               })()}
