@@ -172,7 +172,7 @@ function Sidebar({ ticks, wsStatus, open, onClose, user, onLogout }) {
           <div className="logo-mark">
             <div className="logo-icon">₹</div>
             <div>
-              <div className="logo-text">IndiaStocks AI</div>
+              <div className="logo-text">IndiaStocks</div>
               <div className="logo-sub">Your market co-pilot</div>
             </div>
           </div>

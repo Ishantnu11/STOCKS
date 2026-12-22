@@ -1513,7 +1513,7 @@ export default function TickertapeStockModal({ symbol, ticks, onClose, onAddToWa
           backgroundColor: 'var(--clr-surface-2)',
         }}>
           <div style={{ fontSize: 12, color: 'var(--clr-text-3)' }}>
-            Data powered by IndiaStocks AI & Tickertape Scorecard methodology.
+            Data powered by IndiaStocks & Tickertape Scorecard methodology.
           </div>
           <button
             onClick={onClose}

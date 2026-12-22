@@ -144,7 +144,7 @@ export default function LoginPage({ onLogin }) {
                 ₹
               </div>
               <div>
-                <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em' }}>IndiaStocks AI</div>
+                <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em' }}>IndiaStocks</div>
                 <div style={{ fontSize: 12.5, color: '#94A3B8' }}>Your Indian market co-pilot</div>
               </div>
             </div>
@@ -224,7 +224,7 @@ export default function LoginPage({ onLogin }) {
             <p style={{ margin: 0, fontSize: 13, color: 'var(--clr-text-3)' }}>
               {mode === 'login'
                 ? 'Sign in to continue to your live market dashboard.'
-                : 'Set up your personal IndiaStocks AI workspace in seconds.'}
+                : 'Set up your personal IndiaStocks workspace in seconds.'}
             </p>
           </div>
 

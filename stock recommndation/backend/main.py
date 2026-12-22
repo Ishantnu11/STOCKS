@@ -87,7 +87,7 @@ async def lifespan(app: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="IndiaStocks AI", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="IndiaStocks", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1132,7 +1132,7 @@ async def mcp_holidays():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "IndiaStocks AI Backend v2"}
+    return {"status": "ok", "service": "IndiaStocks Backend v2"}
 
 
 # --- Static SPA Frontend Mounting (for Render / Docker single-service deployment) ---
