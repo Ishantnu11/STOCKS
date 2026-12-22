@@ -12,7 +12,10 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-import yfinance as yf
+try:
+    import yfinance as yf
+except ImportError:
+    import yf_lite as yf
 import pandas as pd
 
 # Add TradingAgents path to sys.path so tradingagents module can be imported cleanly

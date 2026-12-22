@@ -20,7 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
+try:
+    import yfinance as yf
+except ImportError:
+    import yf_lite as yf
 from market_data import _fetch_ticks_combined_sync, REAL_EXCHANGE_PRICES, _get_nse_live
 from trading_agents_service import TradingAgentsService
 

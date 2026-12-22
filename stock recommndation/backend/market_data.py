@@ -41,7 +41,8 @@ try:
     import yfinance as yf
     YFINANCE_AVAILABLE = True
 except ImportError:
-    YFINANCE_AVAILABLE = False
+    import yf_lite as yf
+    YFINANCE_AVAILABLE = True
 
 logger = logging.getLogger(__name__)
 executor = ThreadPoolExecutor(max_workers=10)

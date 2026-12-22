@@ -11,9 +11,14 @@ backend/__pycache__
 backend/ds_data
 backend/reports
 backend/logs
+backend/data
 backend/backtest_*.json
 backend/daily_rec_history.json
 backend/run_daily.bat
+backend/ds_*.py
+backend/run_backtest.py
+backend/daily_analysis_engine.py
+backend/migrate_local_to_cloud.py
 STOCK
 start.bat
 Dockerfile

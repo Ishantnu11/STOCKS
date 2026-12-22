@@ -6,7 +6,7 @@
     "api/index.py": {
       "maxDuration": 60,
       "includeFiles": "backend/*.py",
-      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,STOCK/**,backend/ds_data/**,backend/reports/**,backend/logs/**,backend/__pycache__/**}"
+      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,STOCK/**,backend/ds_data/**,backend/reports/**,backend/logs/**,backend/data/**,backend/__pycache__/**,backend/backtest_*.json,backend/daily_rec_history.json,backend/ds_*.py,backend/run_backtest.py,backend/daily_analysis_engine.py,backend/migrate_local_to_cloud.py}"
     }
   },
   "rewrites": [
