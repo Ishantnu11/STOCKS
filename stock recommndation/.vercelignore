@@ -9,9 +9,9 @@ __pycache__
 api/__pycache__
 backend/__pycache__
 backend/ds_data
+backend/data
 backend/reports
 backend/logs
-backend/data
 backend/backtest_*.json
 backend/daily_rec_history.json
 backend/run_daily.bat

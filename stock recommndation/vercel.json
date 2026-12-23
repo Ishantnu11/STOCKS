@@ -5,8 +5,8 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "includeFiles": "backend/*.py",
-      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,STOCK/**,backend/ds_*,backend/data/**,backend/reports/**,backend/logs/**,backend/run_backtest.py,backend/daily_analysis_engine.py}"
+      "includeFiles": "backend/{main,recommender,market_data,broker_integrations,trading_agents_service,orderblock_engine,paper_trading,backtest_engine,auth_service,database}.py",
+      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,STOCK/**,backend/ds_*,backend/ds_data/**,backend/data/**,backend/reports/**,backend/logs/**,backend/__pycache__/**,backend/backtest_*.json,backend/daily_rec_history.json,backend/run_backtest.py,backend/daily_analysis_engine.py,backend/migrate_local_to_cloud.py,backend/run_daily.bat}"
     }
   },
   "rewrites": [

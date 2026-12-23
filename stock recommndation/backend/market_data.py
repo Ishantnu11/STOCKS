@@ -41,8 +41,7 @@ try:
     import yfinance as yf
     YFINANCE_AVAILABLE = True
 except ImportError:
-    import yf_lite as yf
-    YFINANCE_AVAILABLE = True
+    YFINANCE_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 executor = ThreadPoolExecutor(max_workers=10)
@@ -937,7 +936,7 @@ def _fetch_single_yahoo_rt(sym: str, clean: str, now_ts: int) -> Optional[Dict]:
             if price <= 0:
                 continue
 
-            prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or price)
+            prev_close = float(meta.get("previousClose") or meta.get("regularMarketPreviousClose") or meta.get("chartPreviousClose") or price)
             high_price = float(meta.get("regularMarketDayHigh") or price)
             low_price = float(meta.get("regularMarketDayLow") or price)
             volume = int(meta.get("regularMarketVolume") or 0)
@@ -1145,8 +1144,51 @@ def _fetch_nse_ticks_sync(symbols: List[str]) -> List[Dict]:
     return results
 
 
+def _fetch_bse_sensex_sync() -> Optional[Dict]:
+    """Fetch official BSE SENSEX quote (accurate Prev_Close & Chg) using curl_cffi TLS impersonation."""
+    try:
+        from curl_cffi import requests as creq
+        resp = creq.get(
+            "https://api.bseindia.com/BseIndiaAPI/api/MktCapBoard/w?type=2&cat=1",
+            impersonate="chrome120",
+            headers={"Referer": "https://www.bseindia.com/", "Accept": "application/json"},
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            return None
+        rows = resp.json().get("RealTime") or []
+        row = next((r for r in rows if "SENSEX" in str(r.get("IndexName", "")).upper()), rows[0] if rows else None)
+        if not row:
+            return None
+        price = float(row.get("Curvalue") or 0)
+        if price <= 0:
+            return None
+        prev_close = float(row.get("Prev_Close") or price)
+        change = round(float(row.get("Chg") if row.get("Chg") is not None else (price - prev_close)), 2)
+        pct = round(float(row.get("ChgPer") if row.get("ChgPer") is not None else ((change / prev_close * 100) if prev_close else 0.0)), 2)
+        return {
+            "symbol": "BSESN",
+            "full_symbol": "^BSESN",
+            "name": "SENSEX",
+            "exchange": "BSE",
+            "price": round(price, 2),
+            "prev_close": round(prev_close, 2),
+            "change": change,
+            "change_pct": pct,
+            "open": round(float(row.get("I_open") or 0), 2),
+            "dayHigh": round(float(row.get("High") or price), 2),
+            "dayLow": round(float(row.get("Low") or price), 2),
+            "volume": 0,
+            "ts": int(time.time() * 1000),
+            "source": "BSE Official",
+        }
+    except Exception as e:
+        logger.debug(f"BSE SENSEX fetch error: {e}")
+        return None
+
+
 def _fetch_nse_indices_sync() -> List[Dict]:
-    """PRIMARY: Real-time second-by-second NIFTY 50, NIFTY BANK, SENSEX indices (Yahoo RT -> NSE fallback)."""
+    """PRIMARY: Official NSE/BSE Index quotes (accurate previousClose) with Yahoo RT/fast_info fallback."""
     index_meta = [
         ("^NSEI", "NSEI", "NIFTY 50", "NSE"),
         ("^NSEBANK", "NSEBANK", "NIFTY BANK", "NSE"),
@@ -1154,93 +1196,88 @@ def _fetch_nse_indices_sync() -> List[Dict]:
     ]
     by_clean: Dict[str, Dict] = {}
 
-    # 1. Sub-second real-time index ticks via Yahoo Finance v8 (~0.4-0.6s total)
-    try:
-        rt_items = _fetch_yahoo_realtime_sync([m[0] for m in index_meta])
-        meta_lookup = {m[1]: m for m in index_meta}
-        for item in rt_items:
-            c = item.get("symbol", "")
-            if c in meta_lookup and float(item.get("price") or 0) > 0:
-                full_sym, clean_sym, idx_name, exchange = meta_lookup[c]
+    # 1. Official NSE all_indices() in a single call (has exact yesterday previousClose, variation, percentChange)
+    nse = _get_nse_live()
+    if nse:
+        try:
+            all_idx = nse.all_indices()
+            idx_rows = {str(r.get("index", "")).upper(): r for r in (all_idx.get("data") or []) if r.get("index")}
+            for full_sym, clean_sym, idx_name, exchange in index_meta:
+                if exchange != "NSE":
+                    continue
+                d = idx_rows.get(idx_name.upper())
+                if not d:
+                    continue
+                price = float(d.get("last") or 0.0)
+                if price <= 0:
+                    continue
+                prev_close = float(d.get("previousClose") or price)
+                change = round(float(d.get("variation") if d.get("variation") is not None else (price - prev_close)), 2)
+                pct = round(float(d.get("percentChange") if d.get("percentChange") is not None else ((change / prev_close * 100) if prev_close else 0.0)), 2)
                 by_clean[clean_sym] = {
                     "symbol": clean_sym,
                     "full_symbol": full_sym,
                     "name": idx_name,
                     "exchange": exchange,
-                    "price": round(float(item["price"]), 2),
-                    "prev_close": round(float(item.get("prev_close") or item["price"]), 2),
-                    "change": round(float(item.get("change") or 0), 2),
-                    "change_pct": round(float(item.get("change_pct") or 0), 2),
-                    "open": round(float(item.get("open_price") or 0), 2),
-                    "dayHigh": round(float(item.get("high_price") or 0), 2),
-                    "dayLow": round(float(item.get("low_price") or 0), 2),
-                    "volume": int(item.get("volume") or 0),
-                    "ts": item.get("ts") or int(time.time() * 1000),
-                    "market_time": item.get("market_time") or 0,
-                    "source": "Index Real-Time",
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "change": change,
+                    "change_pct": pct,
+                    "open": round(float(d.get("open") or 0), 2),
+                    "dayHigh": round(float(d.get("high") or price), 2),
+                    "dayLow": round(float(d.get("low") or price), 2),
+                    "volume": 0,
+                    "ts": int(time.time() * 1000),
+                    "source": "NSE Official",
                 }
-    except Exception as e:
-        logger.debug(f"Yahoo RT index fetch error: {e}")
+        except Exception as e:
+            logger.debug(f"NSELive all_indices error: {e}")
 
-    # 2. NSELive fallback only for missing NSE indices
-    missing_nse = [(idx_name, clean_sym, exchange) for _, clean_sym, idx_name, exchange in index_meta if clean_sym not in by_clean and exchange == "NSE"]
-    if missing_nse:
-        nse = _get_nse_live()
-        if nse:
-            for idx_name, clean_sym, exchange in missing_nse:
-                try:
-                    data = nse.live_index(idx_name)
-                    rows = data.get("data") or []
-                    d = rows[0] if rows else {}
-                    price = float(d.get("lastPrice") or 0.0)
-                    if price <= 0:
-                        continue
-                    prev_close = float(d.get("previousClose") or price)
+    # 2. Official BSE SENSEX
+    sensex = _fetch_bse_sensex_sync()
+    if sensex:
+        by_clean["BSESN"] = sensex
+
+    # 3. Fallback via Yahoo Finance RT (+ fast_info previous_close when Yahoo 1d lacks previousClose) for any missing indices
+    missing_meta = [m for m in index_meta if m[1] not in by_clean]
+    if missing_meta:
+        try:
+            rt_items = _fetch_yahoo_realtime_sync([m[0] for m in missing_meta])
+            meta_lookup = {m[1]: m for m in missing_meta}
+            for item in rt_items:
+                c = item.get("symbol", "")
+                if c in meta_lookup and float(item.get("price") or 0) > 0:
+                    full_sym, clean_sym, idx_name, exchange = meta_lookup[c]
+                    price = round(float(item["price"]), 2)
+                    prev_close = round(float(item.get("prev_close") or price), 2)
+                    if YFINANCE_AVAILABLE:
+                        try:
+                            fi_prev = float(yf.Ticker(full_sym).fast_info.get("previousClose") or 0)
+                            if fi_prev > 0:
+                                prev_close = round(fi_prev, 2)
+                        except Exception:
+                            pass
                     change = round(price - prev_close, 2)
                     pct = round((change / prev_close * 100), 2) if prev_close else 0.0
                     by_clean[clean_sym] = {
                         "symbol": clean_sym,
-                        "full_symbol": f"^{clean_sym}",
+                        "full_symbol": full_sym,
                         "name": idx_name,
                         "exchange": exchange,
-                        "price": round(price, 2),
-                        "prev_close": round(prev_close, 2),
+                        "price": price,
+                        "prev_close": prev_close,
                         "change": change,
                         "change_pct": pct,
-                        "open": float(d.get("open") or 0),
-                        "dayHigh": float(d.get("dayHigh") or 0),
-                        "dayLow": float(d.get("dayLow") or 0),
-                        "volume": int(d.get("totalTradedVolume") or 0),
-                        "ts": int(time.time() * 1000),
-                        "source": "NSE Live",
+                        "open": round(float(item.get("open_price") or 0), 2),
+                        "dayHigh": round(float(item.get("high_price") or 0), 2),
+                        "dayLow": round(float(item.get("low_price") or 0), 2),
+                        "volume": int(item.get("volume") or 0),
+                        "ts": item.get("ts") or int(time.time() * 1000),
+                        "market_time": item.get("market_time") or 0,
+                        "source": "Index Real-Time",
                     }
-                except Exception as e:
-                    logger.debug(f"NSELive index error for {idx_name}: {e}")
-
-    # 3. yfinance fallback for SENSEX if still missing
-    if "BSESN" not in by_clean and YFINANCE_AVAILABLE:
-        try:
-            t = yf.Ticker("^BSESN")
-            info = t.fast_info
-            price = round(float(info.last_price or 0), 2)
-            if price > 0:
-                prev_close = round(float(info.previous_close or price), 2)
-                change = round(price - prev_close, 2)
-                change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
-                by_clean["BSESN"] = {
-                    "symbol": "BSESN",
-                    "full_symbol": "^BSESN",
-                    "name": "SENSEX",
-                    "exchange": "BSE",
-                    "price": price,
-                    "prev_close": prev_close,
-                    "change": change,
-                    "change_pct": change_pct,
-                    "ts": int(time.time() * 1000),
-                    "source": "BSE Live",
-                }
         except Exception as e:
-            logger.debug(f"yfinance SENSEX error: {e}")
+            logger.debug(f"Yahoo RT index fallback error: {e}")
 
     return [by_clean[m[1]] for m in index_meta if m[1] in by_clean]
 
