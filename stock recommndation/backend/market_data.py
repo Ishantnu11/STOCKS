@@ -1575,6 +1575,73 @@ def _fetch_nifty500_universe_sync() -> List[Dict]:
     return _nifty500_cache
 
 
+_cloud_movers_cache: Dict[str, Any] = {}
+
+
+def _fetch_yahoo_in_movers_sync(scr_id: str) -> List[Dict]:
+    """Cloud fallback for full-NSE day gainers/losers/most-actives when NSELive blocks datacenter IPs."""
+    now = time.time()
+    cached = _cloud_movers_cache.get(scr_id)
+    if cached and (now - cached[0] < _NIFTY500_CACHE_TTL):
+        return cached[1]
+
+    url = (
+        "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved"
+        f"?formatted=false&lang=en-IN&region=IN&scrIds={scr_id}&count=80"
+    )
+    payload = None
+    try:
+        try:
+            from curl_cffi import requests as creq
+            resp = creq.get(url, impersonate="chrome120", timeout=6)
+        except Exception:
+            resp = _get_yahoo_rt_session().get(url, timeout=6)
+        if resp.status_code == 200:
+            payload = resp.json()
+    except Exception as e:
+        logger.debug(f"Yahoo IN screener ({scr_id}) error: {e}")
+
+    quotes = (((payload or {}).get("finance") or {}).get("result") or [{}])[0].get("quotes") or []
+    liquid: List[Dict] = []
+    relaxed: List[Dict] = []
+    for q in quotes:
+        sym = str(q.get("symbol") or "").upper()
+        if not sym.endswith(".NS"):
+            continue
+        clean = sym[:-3]
+        if not clean or "-" in clean:
+            continue
+        p = float(q.get("regularMarketPrice") or 0.0)
+        if p < 10.0:
+            continue
+        pc = float(q.get("regularMarketPreviousClose") or p)
+        chg = round(float(q.get("regularMarketChange") if q.get("regularMarketChange") is not None else (p - pc)), 2)
+        pct = round(float(q.get("regularMarketChangePercent") if q.get("regularMarketChangePercent") is not None else ((chg / pc * 100) if pc else 0.0)), 2)
+        vol = int(q.get("regularMarketVolume") or 0)
+        row = {
+            "symbol": clean,
+            "full_symbol": sym,
+            "price": round(p, 2),
+            "prev_close": round(pc, 2),
+            "change": chg,
+            "change_pct": pct,
+            "volume": vol,
+            "open_price": round(float(q.get("regularMarketOpen") or 0.0), 2),
+            "high_price": round(float(q.get("regularMarketDayHigh") or p), 2),
+            "low_price": round(float(q.get("regularMarketDayLow") or p), 2),
+            "source": "NSE Cloud Movers",
+        }
+        relaxed.append(row)
+        if scr_id == "most_actives_in" or vol >= 50000:
+            liquid.append(row)
+
+    out = liquid if len(liquid) >= 10 else relaxed
+    if out:
+        _cloud_movers_cache[scr_id] = (now, out)
+        return out
+    return cached[1] if cached else []
+
+
 class MarketDataService:
     def __init__(self):
         self._loop = None
@@ -1652,32 +1719,50 @@ class MarketDataService:
         }
 
     async def get_top_gainers(self) -> List[Dict]:
-        """Fetch top 10 gainers from authentic NIFTY 500 constituents (no penny stocks, no rights entitlements)."""
+        """Fetch top 10 gainers from authentic NIFTY 500 constituents (cloud screener + large-cap fallback)."""
         items = await self._run_sync(_fetch_nifty500_universe_sync)
         if items:
             gainers = [x for x in items if x.get("change_pct", 0) > 0 and x.get("price", 0) >= 10.0]
             gainers.sort(key=lambda x: x.get("change_pct", 0), reverse=True)
             return gainers[:10]
+        cloud = await self._run_sync(_fetch_yahoo_in_movers_sync, "day_gainers_in")
+        if cloud:
+            gainers = [x for x in cloud if x.get("change_pct", 0) > 0 and x.get("price", 0) >= 10.0]
+            gainers.sort(key=lambda x: x.get("change_pct", 0), reverse=True)
+            if gainers:
+                return gainers[:10]
         data = await self._run_sync(_fetch_ticks_combined_sync, NSE_LARGE_CAP[:25])
         return sorted([x for x in data if x.get("change_pct", 0) > 0], key=lambda x: x.get("change_pct", 0), reverse=True)[:10]
 
     async def get_top_losers(self) -> List[Dict]:
-        """Fetch top 10 losers from authentic NIFTY 500 constituents (full list of 10 genuine losers)."""
+        """Fetch top 10 losers from authentic NIFTY 500 constituents (cloud screener + large-cap fallback)."""
         items = await self._run_sync(_fetch_nifty500_universe_sync)
         if items:
             losers = [x for x in items if x.get("change_pct", 0) < 0 and x.get("price", 0) >= 10.0]
             losers.sort(key=lambda x: x.get("change_pct", 0))
             return losers[:10]
+        cloud = await self._run_sync(_fetch_yahoo_in_movers_sync, "day_losers_in")
+        if cloud:
+            losers = [x for x in cloud if x.get("change_pct", 0) < 0 and x.get("price", 0) >= 10.0]
+            losers.sort(key=lambda x: x.get("change_pct", 0))
+            if losers:
+                return losers[:10]
         data = await self._run_sync(_fetch_ticks_combined_sync, NSE_LARGE_CAP[:25])
         return sorted([x for x in data if x.get("change_pct", 0) < 0], key=lambda x: x.get("change_pct", 0))[:10]
 
     async def get_volume_shakers(self) -> List[Dict]:
-        """Fetch top 10 most actively traded stocks by volume from authentic NIFTY 500 constituents."""
+        """Fetch top 10 most actively traded stocks by volume from NIFTY 500 (cloud screener + large-cap fallback)."""
         items = await self._run_sync(_fetch_nifty500_universe_sync)
         if items:
             active = [x for x in items if x.get("volume", 0) > 0]
             active.sort(key=lambda x: x.get("volume", 0), reverse=True)
             return active[:10]
+        cloud = await self._run_sync(_fetch_yahoo_in_movers_sync, "most_actives_in")
+        if cloud:
+            active = [x for x in cloud if x.get("volume", 0) > 0]
+            active.sort(key=lambda x: x.get("volume", 0), reverse=True)
+            if active:
+                return active[:10]
         data = await self._run_sync(_fetch_ticks_combined_sync, NSE_LARGE_CAP[:25])
         return sorted(data, key=lambda x: x.get("volume", 0), reverse=True)[:10]
 
